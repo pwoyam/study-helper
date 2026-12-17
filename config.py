@@ -6,19 +6,29 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).parent / ".env")
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite"
 GEMINI_ENDPOINT = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
     f"{GEMINI_MODEL}:generateContent"
 )
 
-# ⌘P = تشریحی  |  ⌘⇧P = تستی
-HOTKEY_DETAILED = "<cmd>+p"
-HOTKEY_QUICK = "<cmd>+<shift>+p"
+# Thinking tokens may count toward the output limit, so keep it generous.
+GENERATION = {
+    "detailed": {
+        "maxOutputTokens": 8192,
+        "thinkingConfig": {"thinkingLevel": "MEDIUM"},
+    },
+    "quick": {
+        "maxOutputTokens": 4096,
+        "thinkingConfig": {"thinkingLevel": "LOW"},
+    },
+}
 
 PROMPT_DETAILED = (
     "You are a precise study assistant. Solve the user's question "
     "(often in Persian) step by step with full explanation. "
+    "Answer in the language of the question. "
+    "Write formulas as plain Unicode text, never LaTeX. "
     "If an image is provided, read the question from the image first. "
     "If the image contains multiple questions, answer all of them. "
     "If something is unreadable, say so instead of guessing."
@@ -32,5 +42,6 @@ PROMPT_QUICK = (
     "Do NOT explain. Do NOT show steps. Do NOT add any extra text. "
     "If the image contains multiple questions, output one short answer "
     "per line in order. "
-    "If an image is provided, read the question from the image first."
+    "If an image is provided, read the question from the image first. "
+    "If something is unreadable, say so instead of guessing."
 )
