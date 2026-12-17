@@ -22,3 +22,9 @@ The selected image and typed text are sent to Google's Gemini API.
 ## Tests
 
     QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests
+
+## Install (macOS app)
+
+Run `bash build_app.sh`, open `dist/StudyHelper.dmg` and drag the app to
+Applications. The app is not notarized: on first launch allow it under
+System Settings → Privacy & Security, then grant Screen Recording.
