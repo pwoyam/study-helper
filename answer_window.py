@@ -52,6 +52,8 @@ class AnswerWindow(QtWidgets.QWidget):
     text_submitted = QtCore.Signal(str, str)  # (text, mode)
     capture_requested = QtCore.Signal()
     key_saved = QtCore.Signal(str)
+    simplify_requested = QtCore.Signal()
+    history_requested = QtCore.Signal()
 
     def __init__(self):
         super().__init__()
@@ -66,6 +68,7 @@ class AnswerWindow(QtWidgets.QWidget):
         self.pages = QtWidgets.QStackedWidget()
         self.pages.addWidget(self._main_page())
         self.pages.addWidget(self._settings_page())
+        self.pages.addWidget(self._history_page())
         QtWidgets.QVBoxLayout(self).addWidget(self.pages)
 
     def _main_page(self):
@@ -76,6 +79,7 @@ class AnswerWindow(QtWidgets.QWidget):
         header = QtWidgets.QHBoxLayout()
         header.addWidget(_label("Study Helper", "title"))
         header.addStretch()
+        header.addWidget(_button("تاریخچه", self.history_requested.emit))
         header.addWidget(_button("تنظیمات", self.show_settings))
         layout.addLayout(header)
 
@@ -112,6 +116,9 @@ class AnswerWindow(QtWidgets.QWidget):
         self.copy_btn = _button("کپی جواب", self._copy)
         self.copy_btn.hide()
         status.addWidget(self.copy_btn)
+        self.simple_btn = _button("ساده‌تر بگو", self.simplify_requested.emit)
+        self.simple_btn.hide()
+        status.addWidget(self.simple_btn)
         layout.addLayout(status)
 
         row = QtWidgets.QHBoxLayout()
@@ -146,6 +153,43 @@ class AnswerWindow(QtWidgets.QWidget):
         layout.addStretch()
         layout.addWidget(_button("بازگشت", self.show_main))
         return page
+
+    def _history_page(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.addWidget(_label("تاریخچه", "title"))
+        self.history_list = QtWidgets.QListWidget()
+        self.history_list.itemClicked.connect(self._open_item)
+        layout.addWidget(self.history_list, 1)
+        self.clear_btn = _button("پاک کردن تاریخچه", self._confirm_clear)
+        layout.addWidget(self.clear_btn)
+        layout.addWidget(_button("بازگشت", self.show_main))
+        return page
+
+    def show_history(self, history):
+        self._history = history
+        self.clear_btn.setText("پاک کردن تاریخچه")
+        self.history_list.clear()
+        for item in history.items:
+            row = QtWidgets.QListWidgetItem(item["question"][:60])
+            row.setData(Qt.ItemDataRole.UserRole, item)
+            self.history_list.addItem(row)
+        self.pages.setCurrentIndex(2)
+
+    def _open_item(self, row):
+        item = row.data(Qt.ItemDataRole.UserRole)
+        if self.send_btn.isEnabled():
+            self.set_answer(item["answer"], item["mode"])
+            # "Simpler" applies to the live question only.
+            self.simple_btn.hide()
+            self.show_main()
+
+    def _confirm_clear(self):
+        if self.clear_btn.text() == "مطمئنید؟ دوباره بزنید":
+            self._history.clear()
+            self.show_history(self._history)
+        else:
+            self.clear_btn.setText("مطمئنید؟ دوباره بزنید")
 
     def show_settings(self):
         self.pages.setCurrentIndex(1)
@@ -187,6 +231,7 @@ class AnswerWindow(QtWidgets.QWidget):
     def set_loading(self):
         self.text.clear()
         self.copy_btn.hide()
+        self.simple_btn.hide()
         self.progress.show()
         self.status.setText("در حال فکر کردن…")
 
@@ -198,10 +243,12 @@ class AnswerWindow(QtWidgets.QWidget):
         else:
             self.text.setMarkdown(text)
         self.copy_btn.show()
+        self.simple_btn.show()
 
     def set_error(self, message):
         self.progress.hide()
         self.copy_btn.hide()
+        self.simple_btn.hide()
         self.status.setText("مشکلی پیش آمد")
         self.text.setPlainText(message)
 

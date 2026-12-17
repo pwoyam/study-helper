@@ -8,6 +8,7 @@ from answer_window import AnswerWindow
 import keystore
 from capture import ScreenCapture
 from gemini_client import GeminiClient, GeminiError
+from history import History
 
 
 class StudyHelper(QtCore.QObject):
@@ -17,6 +18,8 @@ class StudyHelper(QtCore.QObject):
     def __init__(self, client=None, capture=None):
         super().__init__()
         self.window = AnswerWindow()
+        self.history = History()
+        self._last = {}
         self._client = client
         self._capture = capture or ScreenCapture(parent=self)
         self._mode = "detailed"
@@ -27,6 +30,9 @@ class StudyHelper(QtCore.QObject):
         self.window.text_submitted.connect(self.ask_text)
         self.window.capture_requested.connect(self.start_capture)
         self.window.key_saved.connect(self.use_key)
+        self.window.simplify_requested.connect(self.simplify)
+        self.window.history_requested.connect(
+            lambda: self.window.show_history(self.history))
         self._capture.captured.connect(self._on_captured)
         self._capture.cancelled.connect(self._on_cancelled)
         self._capture.failed.connect(self._on_capture_failed)
@@ -91,12 +97,24 @@ class StudyHelper(QtCore.QObject):
         self._set_busy(True)
         self._ask(mode, text=question)
 
+    def simplify(self):
+        if self.busy or not self._last:
+            return
+        self._set_busy(True)
+        question = dict(self._last)
+        question["text"] = (question.get("text", "") +
+                            "\n\nExplain much more simply, for a beginner.").strip()
+        last = self._last
+        self._ask("detailed", **question)
+        self._last = last  # repeated clicks must not stack instructions
+
     def _set_busy(self, busy):
         self.busy = busy
         self.window.set_busy(busy)
 
     def _ask(self, mode, **question):
         self.window.set_loading()
+        self._last = question
 
         def work():
             try:
@@ -129,6 +147,7 @@ class StudyHelper(QtCore.QObject):
     def _on_answer(self, text, mode):
         self._set_busy(False)
         self.window.set_answer(text, mode)
+        self.history.add(self._last.get("text") or "سؤال از تصویر", text, mode)
 
     @QtCore.Slot(str)
     def _on_failed(self, message):

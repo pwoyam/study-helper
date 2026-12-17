@@ -15,6 +15,7 @@ from capture import ScreenCapture
 from gemini_client import GeminiClient, GeminiError
 from main import StudyHelper
 
+QtCore.QStandardPaths.setTestModeEnabled(True)
 APP = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
 
