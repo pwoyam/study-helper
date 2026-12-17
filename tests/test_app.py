@@ -64,10 +64,10 @@ class AppTests(unittest.TestCase):
         client, sent = client_returning(200, reply({"text": "پاسخ"}))
         helper = StudyHelper(client=client)
         helper.window.input.setPlainText("سوال")
-        helper.window.detailed_btn.click()
+        helper.window.send_btn.click()
         self.assertTrue(helper.busy)
         helper.window.input.setPlainText("second")
-        helper.window._on_send("quick")
+        helper.window._on_send()
         self.assertEqual(helper.window.input.toPlainText(), "second")
         self.assertTrue(wait_until(lambda: not helper.busy))
         self.assertEqual(helper.window.text.toPlainText(), "پاسخ")
@@ -84,17 +84,18 @@ class AppTests(unittest.TestCase):
             document.lastBlock().textDirection(), QtCore.Qt.LayoutDirection.LeftToRight
         )
 
-    def test_command_enter_sends(self):
+    def test_enter_sends_selected_mode(self):
         helper = StudyHelper(client=client_returning(200, {})[0])
         got = []
         helper.window.text_submitted.disconnect()
         helper.window.text_submitted.connect(lambda t, m: got.append(m))
+        helper.window.short_btn.click()
         helper.window.input.setPlainText("q")
         QtWidgets.QApplication.sendEvent(helper.window.input, QtGui.QKeyEvent(
             QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Return,
-            QtCore.Qt.KeyboardModifier.ControlModifier,
+            QtCore.Qt.KeyboardModifier.NoModifier,
         ))
-        self.assertEqual(got, ["detailed"])
+        self.assertEqual(got, ["quick"])
 
 
 class CaptureTests(unittest.TestCase):

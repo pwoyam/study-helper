@@ -1,144 +1,210 @@
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
+
+Qt = QtCore.Qt
+LIGHT = dict(bg="#F5F7FA", card="#FFFFFF", ink="#1B2435", muted="#667085",
+             line="#D9DFE8", accent="#0F766E", on="#FFFFFF", soft="#E3F1EF")
+DARK = dict(bg="#171C26", card="#202734", ink="#E9EDF4", muted="#9AA5B8",
+            line="#343E50", accent="#3FC1B0", on="#0C1F1C", soft="#1F3A3B")
+STYLE = """
+QWidget {{ background: {bg}; color: {ink}; font-size: 14px; }}
+QLabel#title {{ font-size: 18px; font-weight: 700; }}
+QLabel#muted {{ color: {muted}; font-size: 12px; }}
+QTextBrowser, QPlainTextEdit, QLineEdit {{ background: {card};
+    border: 1px solid {line}; border-radius: 12px; padding: 8px; }}
+QPlainTextEdit:focus, QLineEdit:focus {{ border-color: {accent}; }}
+QPushButton {{ background: {card}; border: 1px solid {line};
+    border-radius: 10px; padding: 7px 14px; }}
+QPushButton:focus {{ border-color: {accent}; }}
+QPushButton#primary {{ background: {accent}; color: {on}; border: none; }}
+QPushButton#capture {{ background: {soft}; border: 2px dashed {accent};
+    border-radius: 14px; padding: 18px; font-size: 16px; font-weight: 600; }}
+QPushButton:checked {{ background: {soft}; border-color: {accent}; }}
+QPushButton:disabled {{ color: {muted}; background: {line}; }}
+QProgressBar {{ border: none; background: {line}; max-height: 3px; }}
+QProgressBar::chunk {{ background: {accent}; }}
+"""
+EMPTY = "\u200fدور سؤال کادر بکشید، یا آن را پایین بنویسید"
+
+
+def _button(text, slot, name=""):
+    button = QtWidgets.QPushButton(text)
+    button.setObjectName(name)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    button.clicked.connect(lambda *_: slot())
+    return button
+
+
+def _label(text, name="muted"):
+    label = QtWidgets.QLabel(text)
+    label.setObjectName(name)
+    label.setWordWrap(True)
+    return label
+
+
+def _auto_direction(editor):
+    document = editor.document()
+    option = document.defaultTextOption()
+    option.setTextDirection(Qt.LayoutDirection.LayoutDirectionAuto)
+    document.setDefaultTextOption(option)
 
 
 class AnswerWindow(QtWidgets.QWidget):
     text_submitted = QtCore.Signal(str, str)  # (text, mode)
+    capture_requested = QtCore.Signal()
+    key_saved = QtCore.Signal(str)
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Study Helper")
-        self.resize(380, 500)
-        self.setMinimumSize(320, 360)
-        self.setWindowFlags(
-            QtCore.Qt.WindowType.Window
-            | QtCore.Qt.WindowType.WindowStaysOnTopHint
-        )
-        self.setStyleSheet(
-            """
-            QWidget { background: #0f1115; color: #e6e6e6; }
-            QTextBrowser, QTextEdit {
-                background: #171a21;
-                border: 1px solid #2a2f3a;
-                border-radius: 10px;
-                padding: 8px;
-                font-size: 13px;
-            }
-            QTextEdit { padding: 6px; }
-            QPushButton {
-                background: #2563eb;
-                color: white;
-                border: none;
-                border-radius: 7px;
-                padding: 7px 12px;
-                font-size: 12px;
-            }
-            QPushButton:hover { background: #1d4ed8; }
-            QPushButton:disabled { background: #1c2029; color: #6b7280; }
-            QPushButton#ghost { background: #2a2f3a; }
-            QPushButton#ghost:hover { background: #3a4152; }
-            QPushButton#ghost:disabled { background: #1c2029; color: #6b7280; }
-            QLabel#status { color: #9aa4b2; font-size: 11px; }
-            QLabel#hint { color: #6b7280; font-size: 10px; }
-            """
-        )
-        self._build_ui()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self.resize(400, 580)
+        self.setMinimumSize(340, 460)
+        scheme = QtGui.QGuiApplication.styleHints().colorScheme()
+        self.setStyleSheet(STYLE.format(
+            **(DARK if scheme == Qt.ColorScheme.Dark else LIGHT)))
+        self.pages = QtWidgets.QStackedWidget()
+        self.pages.addWidget(self._main_page())
+        self.pages.addWidget(self._settings_page())
+        QtWidgets.QVBoxLayout(self).addWidget(self.pages)
 
-    def _build_ui(self):
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
+    def _main_page(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setSpacing(10)
 
-        self.status = QtWidgets.QLabel("در حال آماده‌سازی...")
-        self.status.setObjectName("status")
-        layout.addWidget(self.status)
+        header = QtWidgets.QHBoxLayout()
+        header.addWidget(_label("Study Helper", "title"))
+        header.addStretch()
+        header.addWidget(_button("تنظیمات", self.show_settings))
+        layout.addLayout(header)
+
+        self.capture_btn = _button(
+            "انتخاب سؤال از صفحه\n\u2066⌘ ⇧ 2\u2069", self.capture_requested.emit, "capture")
+        layout.addWidget(self.capture_btn)
+
+        modes = QtWidgets.QHBoxLayout()
+        self.short_btn = _button("جواب کوتاه", lambda: None)
+        self.full_btn = _button("توضیح کامل", lambda: None)
+        group = QtWidgets.QButtonGroup(self)
+        for button in (self.short_btn, self.full_btn):
+            button.setCheckable(True)
+            group.addButton(button)
+            modes.addWidget(button)
+        self.full_btn.setChecked(True)
+        layout.addLayout(modes)
+
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        layout.addWidget(self.progress)
 
         self.text = QtWidgets.QTextBrowser()
         self.text.setOpenExternalLinks(True)
-        self._auto_direction(self.text)
+        self.text.setPlaceholderText(EMPTY)
+        _auto_direction(self.text)
         layout.addWidget(self.text, 1)
 
-        self.input = QtWidgets.QTextEdit()
-        self.input.setPlaceholderText("سوال... (⌘↩ = تشریحی، ⌘⇧↩ = تستی)")
-        self.input.setMaximumHeight(64)
-        self.input.setAcceptRichText(False)
-        self._auto_direction(self.input)
+        status = QtWidgets.QHBoxLayout()
+        self.status = _label("")
+        status.addWidget(self.status, 1)
+        self.copy_btn = _button("کپی جواب", self._copy)
+        self.copy_btn.hide()
+        status.addWidget(self.copy_btn)
+        layout.addLayout(status)
+
+        row = QtWidgets.QHBoxLayout()
+        self.input = QtWidgets.QPlainTextEdit()
+        self.input.setPlaceholderText("\u200fسؤال را بنویسید و Enter بزنید")
+        self.input.setFixedHeight(56)
         self.input.installEventFilter(self)
-        layout.addWidget(self.input)
+        _auto_direction(self.input)
+        row.addWidget(self.input, 1)
+        self.send_btn = _button("بپرس", self._on_send, "primary")
+        row.addWidget(self.send_btn)
+        layout.addLayout(row)
+        return page
 
-        btn_row = QtWidgets.QHBoxLayout()
-        btn_row.setSpacing(6)
-        self.detailed_btn = QtWidgets.QPushButton("تشریحی")
-        self.detailed_btn.clicked.connect(lambda: self._on_send("detailed"))
-        self.quick_btn = QtWidgets.QPushButton("تستی")
-        self.quick_btn.setObjectName("ghost")
-        self.quick_btn.clicked.connect(lambda: self._on_send("quick"))
-        self.copy_btn = QtWidgets.QPushButton("کپی")
-        self.copy_btn.setObjectName("ghost")
-        self.copy_btn.clicked.connect(self._copy)
-        btn_row.addWidget(self.detailed_btn)
-        btn_row.addWidget(self.quick_btn)
-        btn_row.addStretch()
-        btn_row.addWidget(self.copy_btn)
-        layout.addLayout(btn_row)
+    def _settings_page(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setSpacing(12)
+        layout.addWidget(_label("اتصال به Gemini", "title"))
+        layout.addWidget(_label(
+            'کلید رایگان یا پولی خود را از <a href="https://aistudio.google.com/apikey">'
+            "Google AI Studio</a> بگیرید و اینجا وارد کنید."))
+        layout.itemAt(1).widget().setOpenExternalLinks(True)
+        self.key_input = QtWidgets.QLineEdit()
+        self.key_input.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.key_input.setPlaceholderText("API key")
+        layout.addWidget(self.key_input)
+        layout.addWidget(_button("ذخیره کلید", self._save_key, "primary"))
+        layout.addWidget(_label(
+            "کلید در Keychain مک ذخیره می‌شود. تصویر و متن سؤال برای پاسخ "
+            "به Google فرستاده می‌شوند؛ اطلاعات خصوصی را انتخاب نکنید."))
+        layout.addStretch()
+        layout.addWidget(_button("بازگشت", self.show_main))
+        return page
 
-        hint = QtWidgets.QLabel("⌃⌥P: تشریحی | ⌃⌥⇧P: تستی | کادر بالا: متن")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+    def show_settings(self):
+        self.pages.setCurrentIndex(1)
+
+    def show_main(self):
+        self.pages.setCurrentIndex(0)
+
+    @property
+    def mode(self):
+        return "quick" if self.short_btn.isChecked() else "detailed"
 
     def eventFilter(self, obj, event):
-        if obj is self.input and event.type() == QtCore.QEvent.Type.KeyPress:
-            if event.key() in (
-                QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter
-            ):
-                mods = event.modifiers()
-                if mods & QtCore.Qt.KeyboardModifier.ControlModifier:
-                    if mods & QtCore.Qt.KeyboardModifier.ShiftModifier:
-                        self._on_send("quick")
-                    else:
-                        self._on_send("detailed")
-                    return True
+        if (obj is self.input and event.type() == QtCore.QEvent.Type.KeyPress
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            self._on_send()
+            return True
         return super().eventFilter(obj, event)
 
-    @staticmethod
-    def _auto_direction(editor):
-        """Right-to-left for Persian paragraphs, left-to-right for English."""
-        document = editor.document()
-        option = document.defaultTextOption()
-        option.setTextDirection(QtCore.Qt.LayoutDirection.LayoutDirectionAuto)
-        document.setDefaultTextOption(option)
-
-    def _on_send(self, mode):
+    def _on_send(self):
         text = self.input.toPlainText().strip()
-        # While busy, keep the typed question instead of dropping it.
-        if text and self.detailed_btn.isEnabled():
-            self.text_submitted.emit(text, mode)
+        if text and self.send_btn.isEnabled():
+            self.text_submitted.emit(text, self.mode)
             self.input.clear()
 
-    def set_status(self, message: str):
+    def _save_key(self):
+        key = self.key_input.text().strip()
+        if key:
+            self.key_input.clear()
+            self.key_saved.emit(key)
+
+    def set_status(self, message):
         self.status.setText(message)
 
-    def set_busy(self, busy: bool):
-        self.detailed_btn.setEnabled(not busy)
-        self.quick_btn.setEnabled(not busy)
+    def set_busy(self, busy):
+        self.send_btn.setEnabled(not busy)
+        self.capture_btn.setEnabled(not busy)
 
     def set_loading(self):
-        self.status.setText("در حال پرسیدن از Gemini...")
         self.text.clear()
+        self.copy_btn.hide()
+        self.progress.show()
+        self.status.setText("در حال فکر کردن…")
 
-    def set_answer(self, text: str, mode: str = "detailed"):
-        self.status.setText("آماده")
+    def set_answer(self, text, mode="detailed"):
+        self.progress.hide()
+        self.status.setText("")
         if mode == "quick":
             self.text.setPlainText(text)
         else:
             self.text.setMarkdown(text)
+        self.copy_btn.show()
 
-    def set_error(self, message: str):
-        self.status.setText("خطا")
+    def set_error(self, message):
+        self.progress.hide()
+        self.copy_btn.hide()
+        self.status.setText("مشکلی پیش آمد")
         self.text.setPlainText(message)
 
     def _copy(self):
-        answer = self.text.toPlainText()
-        if answer:
-            QtWidgets.QApplication.clipboard().setText(answer)
-            self.status.setText("کپی شد ✅")
+        QtWidgets.QApplication.clipboard().setText(self.text.toPlainText())
+        self.status.setText("کپی شد")

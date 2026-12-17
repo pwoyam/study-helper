@@ -2,3 +2,4 @@ PySide6>=6.7,<7
 httpx>=0.27,<1
 python-dotenv>=1.0,<2
 quickmachotkey>=2025.7.28; sys_platform == "darwin"
+keyring>=25,<26

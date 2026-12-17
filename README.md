@@ -7,20 +7,15 @@ answer from Gemini.
 
     python3 -m venv .venv
     .venv/bin/pip install -r requirements.txt
-    cp -n .env.example .env   # then put your API key in .env
     .venv/bin/python main.py
 
 Requires Python 3.10+. Allow Terminal under
 System Settings → Privacy & Security → Screen Recording.
 
-## Shortcuts
+## Use
 
-| Keys  | Action                          |
-|-------|---------------------------------|
-| ⌃⌥P   | Select a region, detailed answer |
-| ⌃⌥⇧P  | Select a region, short answer    |
-| ⌘↩    | Send typed question (detailed)   |
-| ⌘⇧↩   | Send typed question (short)      |
+Enter your Gemini API key on first launch (stored in Keychain).
+⌘⇧2 selects a question on screen. Enter sends typed text.
 
 The selected image and typed text are sent to Google's Gemini API.
 

@@ -5,6 +5,7 @@ import threading
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from answer_window import AnswerWindow
+import keystore
 from capture import ScreenCapture
 from gemini_client import GeminiClient, GeminiError
 
@@ -21,9 +22,11 @@ class StudyHelper(QtCore.QObject):
         self._mode = "detailed"
         self.busy = False
         self._capturing = False
-        self._hotkeys = None
+        self._hotkey = None
 
         self.window.text_submitted.connect(self.ask_text)
+        self.window.capture_requested.connect(self.start_capture)
+        self.window.key_saved.connect(self.use_key)
         self._capture.captured.connect(self._on_captured)
         self._capture.cancelled.connect(self._on_cancelled)
         self._capture.failed.connect(self._on_capture_failed)
@@ -33,24 +36,25 @@ class StudyHelper(QtCore.QObject):
     def start(self):
         self._place_window()
         try:
-            self._client = self._client or GeminiClient()
-        except GeminiError as exc:
-            self.window.set_error(str(exc))
-            self.window.set_busy(True)
-            self.show_window()
-            return
+            from hotkeys import register_hotkey
 
-        try:
-            from hotkeys import register_hotkeys
-
-            self._hotkeys = register_hotkeys(
-                lambda: self.start_capture("detailed"),
-                lambda: self.start_capture("quick"),
-            )
-            self.window.set_status("آماده ✅")
+            self._hotkey = register_hotkey(self.start_capture)
         except ImportError:
-            self.window.set_status("shortcut در دسترس نیست (فقط macOS)")
+            self.window.set_status("shortcut فقط روی macOS کار می‌کند")
+        if self._client is None:
+            key = keystore.load_key()
+            if key:
+                self._client = GeminiClient(key)
+            else:
+                self.window.show_settings()
         self.show_window()
+
+    def use_key(self, key):
+        self._client = GeminiClient(key)
+        self.window.show_main()
+        saved = keystore.save_key(key)
+        self.window.set_status(
+            "کلید ذخیره شد" if saved else "کلید ذخیره نشد؛ فقط تا بستن برنامه فعال است")
 
     def _place_window(self):
         geo = QtGui.QGuiApplication.primaryScreen().availableGeometry()
@@ -66,10 +70,15 @@ class StudyHelper(QtCore.QObject):
             if not self.window.isVisible():
                 self.show_window()
 
-    def start_capture(self, mode):
-        if self.busy or self._client is None:
+    def start_capture(self):
+        if self.busy:
             return
-        self._mode = mode
+        if self._client is None:
+            self.window.show_settings()
+            self.show_window()
+            return
+        self.window.show_main()
+        self._mode = self.window.mode
         self._set_busy(True)
         self._capturing = True
         self.window.hide()
