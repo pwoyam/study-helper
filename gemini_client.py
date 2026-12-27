@@ -1,11 +1,7 @@
-import base64
-
 import httpx
 
-from config import (
-    GEMINI_API_KEY, GEMINI_ENDPOINT, GEMINI_MODEL, GENERATION,
-    PROMPT_DETAILED, PROMPT_QUICK,
-)
+import agent
+from config import GEMINI_API_KEY, GEMINI_ENDPOINT, GEMINI_MODEL
 
 HTTP_HINTS = {
     400: "درخواست نامعتبر است (یا API key اشتباه است).",
@@ -35,21 +31,11 @@ class GeminiClient:
         self,
         image_png: bytes | None = None,
         text: str = "",
-        mode: str = "detailed",
+        mode: str = "explain",
+        context=(),
     ) -> str:
-        prompt = PROMPT_QUICK if mode == "quick" else PROMPT_DETAILED
-        if text:
-            prompt = f"{prompt}\n\nQuestion: {text}"
-        parts = [{"text": prompt}]
-
-        if image_png:
-            data = base64.b64encode(image_png).decode("ascii")
-            parts.append({"inline_data": {"mime_type": "image/png", "data": data}})
-
-        return self._post({
-            "contents": [{"parts": parts}],
-            "generationConfig": GENERATION["quick" if mode == "quick" else "detailed"],
-        })
+        """Answer one exam question. context = prior (question, answer) pairs."""
+        return self._post(agent.build_request(mode, text, image_png, context))
 
     def _post(self, payload: dict) -> str:
         try:
