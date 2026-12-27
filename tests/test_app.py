@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from capture import ScreenCapture
+from capture import ScreenCapture, _Overlay, crop_png
 from gemini_client import GeminiClient, GeminiError
 from main import StudyHelper
 
@@ -46,7 +46,7 @@ class ClientTests(unittest.TestCase):
         client, sent = client_returning(
             200, reply({"text": "hmm", "thought": True}, {"text": "B"})
         )
-        self.assertEqual(client.ask(image_png=b"png", mode="quick"), "B")
+        self.assertEqual(client.ask(image_png=b"png", mode="answer"), "B")
         self.assertIn("inline_data", sent[0]["contents"][0]["parts"][1])
 
     def test_truncated_answer_is_flagged(self):
@@ -96,29 +96,71 @@ class AppTests(unittest.TestCase):
             QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Return,
             QtCore.Qt.KeyboardModifier.NoModifier,
         ))
-        self.assertEqual(got, ["quick"])
+        self.assertEqual(got, ["answer"])
+
+
+    def test_follow_up_keeps_context_and_new_question_clears(self):
+        client, sent = client_returning(200, reply({"text": "پاسخ اول"}))
+        helper = StudyHelper(client=client)
+        helper.ask_text("سؤال اول", "explain")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertTrue(helper.window.new_btn.isVisibleTo(helper.window))
+        helper.ask_text("چرا؟", "explain")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        contents = sent[1]["contents"]
+        self.assertEqual(contents[0]["parts"][0]["text"], "سؤال اول")
+        self.assertEqual(contents[1]["parts"][0]["text"], "پاسخ اول")
+        helper.window._on_new_question()
+        self.assertEqual(helper._context, [])
+        helper.ask_text("سؤال تازه", "answer")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertEqual(len(sent[2]["contents"]), 1)
+
+    def test_steps_mode_button(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        helper.window.mode_buttons["steps"].click()
+        self.assertEqual(helper.window.mode, "steps")
 
 
 class CaptureTests(unittest.TestCase):
-    def run_capture(self, script):
-        import tempfile
+    def make_overlay(self, events):
+        pixmap = QtGui.QPixmap(200, 100)
+        pixmap.fill(QtGui.QColor("#0a6fe0"))
+        return _Overlay([(QtCore.QRect(0, 0, 200, 100), pixmap)],
+                        lambda image: events.append(image))
 
-        with tempfile.TemporaryDirectory() as folder:
-            program = Path(folder) / "fake"
-            program.write_text(f"#!/bin/sh\n{script}\n")
-            program.chmod(0o755)
-            capture, events = ScreenCapture(str(program)), []
-            capture.captured.connect(lambda b: events.append(("ok", bytes(b))))
-            capture.cancelled.connect(lambda: events.append(("cancel",)))
-            capture.failed.connect(lambda m: events.append(("fail",)))
-            capture.start()
-            self.assertTrue(wait_until(lambda: events))
-            return events
+    def drag(self, overlay, start, end):
+        for kind, point in ((QtCore.QEvent.Type.MouseButtonPress, start),
+                            (QtCore.QEvent.Type.MouseMove, end),
+                            (QtCore.QEvent.Type.MouseButtonRelease, end)):
+            QtWidgets.QApplication.sendEvent(overlay, QtGui.QMouseEvent(
+                kind, QtCore.QPointF(point), QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.MouseButton.LeftButton,
+                QtCore.Qt.KeyboardModifier.NoModifier))
 
-    def test_outcomes(self):
-        self.assertEqual(self.run_capture('printf data > "$3"'), [("ok", b"data")])
-        self.assertEqual(self.run_capture("exit 1"), [("cancel",)])
-        self.assertEqual(self.run_capture("echo denied >&2; exit 1"), [("fail",)])
+    def test_drag_selects_region_as_png(self):
+        events = []
+        overlay = self.make_overlay(events)
+        self.drag(overlay, QtCore.QPoint(10, 10), QtCore.QPoint(110, 60))
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0].startswith(b"\x89PNG"))
+
+    def test_tiny_drag_and_escape_cancel(self):
+        events = []
+        overlay = self.make_overlay(events)
+        self.drag(overlay, QtCore.QPoint(10, 10), QtCore.QPoint(12, 12))
+        self.assertEqual(events, [b""])
+        overlay = self.make_overlay(events)
+        QtWidgets.QApplication.sendEvent(overlay, QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Escape,
+            QtCore.Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(events, [b"", b""])
+
+    def test_crop_png_bounds(self):
+        pixmap = QtGui.QPixmap(50, 50)
+        pixmap.fill(QtGui.QColor("red"))
+        self.assertTrue(crop_png(pixmap, QtCore.QRect(0, 0, 20, 20)))
+        self.assertEqual(crop_png(pixmap, QtCore.QRect(0, 0, 4, 4)), b"")
 
 
 if __name__ == "__main__":
