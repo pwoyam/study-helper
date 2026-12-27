@@ -59,6 +59,39 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(GeminiError):
                 client.ask(text="q")
 
+    def test_http_errors_are_friendly_persian_without_raw_body(self):
+        html = "<!DOCTYPE html><html><title>Error 403 (Forbidden)</title></html>"
+
+        def handler(request):
+            return httpx.Response(403, text=html,
+                                  headers={"content-type": "text/html"})
+
+        client = GeminiClient("key", transport=httpx.MockTransport(handler))
+        with self.assertRaises(GeminiError) as caught:
+            client.ask(text="q")
+        message = str(caught.exception)
+        self.assertNotIn("<", message)
+        self.assertNotIn("DOCTYPE", message)
+        self.assertIn("دسترسی کلید API رد شد", caught.exception.title)
+        self.assertTrue(caught.exception.hint)
+
+    def test_error_mapping_covers_common_statuses(self):
+        for status in (400, 401, 403, 404, 429, 500, 503, 418):
+            client, _ = client_returning(status, {"error": {"message": "x"}})
+            with self.assertRaises(GeminiError) as caught:
+                client.ask(text="q")
+            self.assertTrue(caught.exception.title)
+            self.assertNotIn("{", str(caught.exception))
+
+    def test_network_error_hides_raw_exception(self):
+        def handler(request):
+            raise httpx.ConnectError("secret-host unreachable", request=request)
+
+        client = GeminiClient("key", transport=httpx.MockTransport(handler))
+        with self.assertRaises(GeminiError) as caught:
+            client.ask(text="q")
+        self.assertNotIn("secret-host", str(caught.exception))
+
 
 class AppTests(unittest.TestCase):
     def test_text_question_round_trip(self):
@@ -120,6 +153,39 @@ class AppTests(unittest.TestCase):
         helper = StudyHelper(client=client_returning(200, {})[0])
         helper.window.mode_buttons["steps"].click()
         self.assertEqual(helper.window.mode, "steps")
+
+    def test_segmented_segments_are_equal_and_inside_track(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        window = helper.window
+        window.resize(400, 580)
+        window.show()
+        APP.processEvents()
+        widths = [b.width() for b in window.segmented.buttons]
+        self.assertLessEqual(max(widths) - min(widths), 1)
+        pill = window.segmented._pill
+        self.assertGreaterEqual(pill.left(), 2)
+        self.assertLessEqual(pill.right(), window.segmented.width() - 2)
+        # RTL: first mode ("answer") sits at the right.
+        self.assertGreater(window.mode_buttons["answer"].x(),
+                           window.mode_buttons["steps"].x())
+        window.hide()
+
+    def test_error_state_shows_title_and_hint_not_raw_html(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        helper.window.set_error(
+            "دسترسی کلید API رد شد\nدر Google AI Studio بررسی کنید.")
+        self.assertEqual(helper.window.card_stack.currentIndex(), 2)
+        self.assertEqual(helper.window.error_title.text(),
+                         "دسترسی کلید API رد شد")
+        self.assertIn("Google AI Studio", helper.window.error_hint.text())
+        helper.window.set_error("(403) <!DOCTYPE html><html>boom</html>")
+        self.assertNotIn("<", helper.window.error_title.text())
+
+    def test_placeholder_has_no_bidi_mixing(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        self.assertNotIn("Enter", helper.window.input.placeholderText())
+        helper.window.set_follow_up(True)
+        self.assertNotIn("Enter", helper.window.input.placeholderText())
 
 
 class CaptureTests(unittest.TestCase):
