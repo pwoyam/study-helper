@@ -101,7 +101,7 @@ class GeminiClient:
                 "سؤال را واضح‌تر بنویسید یا دوباره انتخاب کنید.")
 
         candidate = candidates[0]
-        parts = candidate.get("content", {}).get("parts", [])
+        parts = (candidate.get("content") or {}).get("parts") or []
         text = "".join(
             p.get("text", "") for p in parts if not p.get("thought")
         ).strip()

@@ -48,6 +48,66 @@ class DetectTests(unittest.TestCase):
             "explain", "الف) ۱\nب) ۲\nج) ۳\nد) ۴")
         self.assertIn("multiple-choice", instruction)
 
+    def test_inline_options_with_hint_are_multiple_choice(self):
+        self.assertEqual(agent.detect_question_type(
+            "کدام گزینه درست است؟ الف) یک ب) دو ج) سه د) چهار"),
+            "multiple_choice")
+        self.assertEqual(agent.detect_question_type(
+            "کدام گزینه صحیح است؟ 1) الف 2) ب"), "multiple_choice")
+        self.assertEqual(agent.detect_question_type(
+            "Which option is correct? a) one b) two"), "multiple_choice")
+
+
+class TypeTagTests(unittest.TestCase):
+    def test_labels_cover_the_five_chips(self):
+        self.assertEqual(agent.type_label("multiple_choice"), "تستی")
+        self.assertEqual(agent.type_label("math"), "ریاضی")
+        self.assertEqual(agent.type_label("code"), "کد")
+        self.assertEqual(agent.type_label("language"), "زبان")
+        self.assertEqual(agent.type_label("descriptive"), "تشریحی")
+        self.assertEqual(agent.type_label("unknown"), "")
+        self.assertEqual(agent.type_label(None), "")
+
+    def test_model_tag_is_extracted_and_removed(self):
+        clean, kind = agent.split_type_tag(
+            "✅ پاسخ: گزینهٔ ب\n\nچون ...\n[[type: multiple_choice]]")
+        self.assertEqual(kind, "multiple_choice")
+        self.assertEqual(clean, "✅ پاسخ: گزینهٔ ب\n\nچون ...")
+        self.assertNotIn("[[type", clean)
+
+    def test_persian_alias_and_unknown_tag(self):
+        self.assertEqual(agent.split_type_tag("x\n[[type: ریاضی]]"),
+                         ("x", "math"))
+        self.assertEqual(agent.split_type_tag("x\n[[type: weird]]"),
+                         ("x", None))
+        self.assertEqual(agent.split_type_tag("just text"),
+                         ("just text", None))
+
+    def test_prompt_requests_machine_type_tag(self):
+        payload = agent.build_request("explain", text="2+2")
+        system = payload["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("[[type: KEY]]", system)
+        self.assertIn("multiple_choice", system)
+
+    def test_explicit_question_type_overrides_heuristic(self):
+        instruction = agent.build_instruction(
+            "explain", "Describe the graph", question_type="math")
+        self.assertIn("math/physics/chemistry", instruction)
+
+
+class DirectAnswerTests(unittest.TestCase):
+    def test_extracts_direct_answer_line(self):
+        self.assertEqual(
+            agent.direct_answer("✅ پاسخ: گزینهٔ ب — ۲x\n\nتوضیح کامل"),
+            "گزینهٔ ب — ۲x")
+        self.assertEqual(
+            agent.direct_answer("**پاسخ:** 4\n\nمراحل"), "4")
+        self.assertEqual(agent.direct_answer("2x + 1"), "2x + 1")
+        self.assertEqual(agent.direct_answer("-2"), "-2")
+        self.assertEqual(agent.direct_answer("−۲"), "−۲")
+        self.assertEqual(agent.direct_answer("\n\nاولین خط\nدوم"), "اولین خط")
+        self.assertEqual(agent.direct_answer(""), "")
+
 
 class RequestTests(unittest.TestCase):
     def test_request_shape_and_system(self):

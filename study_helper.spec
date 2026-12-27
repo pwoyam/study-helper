@@ -10,8 +10,12 @@ for candidate in ("build/icon.icns", "build/icon.ico", "build/icon.png"):
         icon = str(root / candidate)
         break
 
-hidden = ["keyring.backends.macOS", "keyring.backends.Windows",
-          "keyring.backends.SecretService", "keyring.backends.chainer"]
+hidden = [
+    "keyring.backends.macOS", "keyring.backends.Windows",
+    "keyring.backends.SecretService", "keyring.backends.chainer",
+    "keyring.backends.libsecret", "keyring.backends.fail",
+    "keyring.backends.null",
+]
 if sys.platform == "darwin":
     hidden += ["quickmachotkey", "quickmachotkey.constants"]
 
@@ -27,27 +31,54 @@ a = Analysis(
     noarchive=False,
 )
 pyz = PYZ(a.pure)
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name="StudyHelper",
-    debug=False,
-    strip=False,
-    upx=False,
-    console=False,
-    icon=icon,
-)
+
 if sys.platform == "darwin":
-    app = BUNDLE(
+    # Standard .app bundle (onedir): fast start, proper bundle layout.
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="StudyHelper",
+        debug=False,
+        strip=False,
+        upx=False,
+        console=False,
+        icon=icon,
+    )
+    coll = COLLECT(
         exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="StudyHelper",
+    )
+    app = BUNDLE(
+        coll,
         name="Study Helper.app",
         icon=icon,
         bundle_identifier="com.pwoyam.studyhelper",
         info_plist={
             "NSHighResolutionCapable": True,
             "LSUIElement": False,
+            "CFBundleShortVersionString": "2.0.0",
+            "CFBundleVersion": "2.0.0",
         },
+    )
+else:
+    # Single-file windowed .exe for Windows.
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name="StudyHelper",
+        debug=False,
+        strip=False,
+        upx=False,
+        console=False,
+        icon=icon,
     )

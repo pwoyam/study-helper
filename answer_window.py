@@ -14,13 +14,15 @@ import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+import agent
 from hotkeys import HOTKEY_LABEL
 
 Qt = QtCore.Qt
 
 # Tokens adapted from zzodrive's style.css (:root + dark scheme).
 LIGHT = dict(
-    bg="#f5f5f7", card="#ffffff", track="#e9e9ec", pill="#ffffff",
+    bg="#f5f5f7", bg_top="#fbfbfd", bg_bottom="#eef0f5",
+    card="#ffffff", track="#e9e9ec", pill="#ffffff",
     ink="#1d1d1f", muted="#6e6e73", faint="#aeaeb2",
     line="rgba(0,0,0,0.08)", hover="rgba(0,0,0,0.05)",
     accent="#0a6fe0", accent_press="#0a63d1", on_accent="#ffffff",
@@ -29,7 +31,8 @@ LIGHT = dict(
     shadow="rgba(0,0,0,0.08)",
 )
 DARK = dict(
-    bg="#262628", card="#343436", track="#1d1d1f", pill="#636366",
+    bg="#262628", bg_top="#2c2c2f", bg_bottom="#1f1f21",
+    card="#343436", track="#1d1d1f", pill="#636366",
     ink="#f5f5f7", muted="#98989f", faint="#6c6c70",
     line="rgba(255,255,255,0.10)", hover="rgba(255,255,255,0.07)",
     accent="#409cff", accent_press="#0a84ff", on_accent="#ffffff",
@@ -39,16 +42,20 @@ DARK = dict(
 )
 
 STYLE = """
-QWidget {{ background: {bg}; color: {ink}; font-size: 13.5px; }}
+QWidget {{ background: transparent; color: {ink}; font-size: 13.5px; }}
 QLabel {{ background: transparent; }}
 QLabel#page-title {{ font-size: 15px; font-weight: 600; }}
 QLabel#brand {{ font-size: 14px; font-weight: 600; }}
 QLabel#muted {{ color: {muted}; font-size: 12px; }}
-QLabel#status {{ color: {muted}; font-size: 11.5px; }}
+QLabel#empty-hint {{ color: {muted}; font-size: 11px; }}
+QLabel#status {{ color: {muted}; font-size: 11.5px; padding: 2px 8px; }}
+QLabel#status[active="true"] {{ background: {hover}; border-radius: 8px; }}
+QLabel#type-chip {{ background: {soft}; color: {accent_press}; border: 1px solid {soft_line};
+    border-radius: 10px; padding: 2px 10px; font-size: 11px; font-weight: 600; }}
 QLabel#empty-title {{ font-size: 14.5px; font-weight: 600; }}
 QLabel#error-title {{ font-size: 14.5px; font-weight: 600; color: {danger}; }}
 QFrame#card {{ background: {card}; border: 1px solid {line};
-    border-radius: 14px; }}
+    border-radius: 16px; }}
 QFrame#toolbar-pill {{ background: {card}; border: 1px solid {line};
     border-radius: 16px; }}
 QTextBrowser {{ background: transparent; border: none; padding: 2px 4px;
@@ -67,13 +74,17 @@ QPushButton#primary {{ background: {accent_press}; color: {on_accent};
     border: none; font-weight: 600; min-height: 30px; }}
 QPushButton#primary:hover {{ background: {accent}; }}
 QPushButton#ghost {{ background: {hover}; border: none; border-radius: 8px;
-    padding: 4px 10px; min-height: 20px; font-size: 12px; color: {muted}; }}
+    padding: 4px 9px; min-height: 20px; font-size: 11.8px; color: {muted}; }}
 QPushButton#ghost:hover {{ color: {ink}; }}
+QPushButton#ghost-accent {{ background: {soft}; border: 1px solid {soft_line};
+    border-radius: 8px; padding: 4px 10px; min-height: 20px; font-size: 11.8px;
+    font-weight: 600; color: {accent_press}; }}
+QPushButton#ghost-accent:hover {{ border-color: {accent}; }}
 QPushButton#danger-ghost {{ background: transparent; border: none;
     color: {danger}; font-size: 12.5px; }}
 QPushButton:disabled {{ color: {faint}; }}
 QListWidget {{ background: {card}; border: 1px solid {line};
-    border-radius: 14px; padding: 6px; outline: none; }}
+    border-radius: 16px; padding: 6px; outline: none; }}
 QListWidget::item {{ padding: 9px 10px; border-radius: 9px; }}
 QListWidget::item:hover {{ background: {hover}; }}
 QListWidget::item:selected {{ background: {soft}; color: {ink}; }}
@@ -92,7 +103,23 @@ PLACEHOLDER_FOLLOW_UP = "سؤال پیگیری درباره همین جواب…
 
 
 def _color(value):
-    return QtGui.QColor(value)
+    """QColor from our tokens: '#rrggbb' or CSS 'rgba(r,g,b,a)'.
+
+    QColor() itself does not parse CSS rgba() strings (it returns an invalid
+    colour, i.e. opaque black), so custom-painted widgets need this helper.
+    """
+    if isinstance(value, QtGui.QColor):
+        return value
+    text = str(value).strip()
+    match = re.match(
+        r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([0-9.]+)\s*)?\)$",
+        text)
+    if match:
+        red, green, blue = (int(match.group(i)) for i in (1, 2, 3))
+        alpha = float(match.group(4)) if match.group(4) is not None else 1.0
+        return QtGui.QColor(red, green, blue,
+                            max(0, min(255, round(alpha * 255))))
+    return QtGui.QColor(text)
 
 
 def _button(text, slot, name=""):
@@ -117,6 +144,71 @@ def _auto_direction(editor):
     option = document.defaultTextOption()
     option.setTextDirection(Qt.LayoutDirection.LayoutDirectionAuto)
     document.setDefaultTextOption(option)
+
+
+class _Input(QtWidgets.QPlainTextEdit):
+    """Compact composer whose Persian placeholder follows RTL alignment.
+
+    Qt's built-in QPlainTextEdit placeholder is always drawn at the left,
+    which looks wrong in an RTL window; this paints it at the right instead.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._placeholder = ""
+        self._placeholder_color = QtGui.QColor("#6e6e73")
+        self._empty_state = True
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.textChanged.connect(self._on_text_changed)
+        self._sync_direction()
+
+    def _on_text_changed(self):
+        self.viewport().update()
+        empty = self.document().isEmpty()
+        if empty != self._empty_state:
+            self._empty_state = empty
+            # Re-apply after the insertion finishes so the block relayouts.
+            QtCore.QTimer.singleShot(0, self._sync_direction)
+
+    def _sync_direction(self):
+        """Empty box: RTL right-aligned; once typing starts, per-paragraph auto."""
+        option = self.document().defaultTextOption()
+        if self.document().isEmpty():
+            option.setTextDirection(Qt.LayoutDirection.RightToLeft)
+            option.setAlignment(Qt.AlignmentFlag.AlignRight)
+        else:
+            option.setTextDirection(Qt.LayoutDirection.LayoutDirectionAuto)
+            option.setAlignment(Qt.AlignmentFlag(0))
+        self.document().setDefaultTextOption(option)
+        self.viewport().update()
+
+    def set_placeholder_text(self, text):
+        if text != self._placeholder:
+            self._placeholder = text
+            self.viewport().update()
+
+    # Keep the usual Qt API names working (tests and callers use them).
+    def setPlaceholderText(self, text):  # noqa: N802 (Qt naming)
+        self.set_placeholder_text(text)
+
+    def placeholderText(self):  # noqa: N802
+        return self._placeholder
+
+    def set_tokens(self, tokens):
+        self._placeholder_color = _color(tokens["muted"])
+        self.viewport().update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._placeholder and self.document().isEmpty():
+            painter = QtGui.QPainter(self.viewport())
+            painter.setFont(self.font())
+            painter.setPen(self._placeholder_color)
+            painter.drawText(
+                self.viewport().rect().adjusted(12, 0, -12, 0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                self._placeholder)
+            painter.end()
 
 
 class _PaintedButton(QtWidgets.QAbstractButton):
@@ -152,23 +244,31 @@ class _PaintedButton(QtWidgets.QAbstractButton):
 
 
 class IconButton(_PaintedButton):
-    """28px ghost icon button (history clock / settings gear / back chevron)."""
+    """28px ghost icon button (pin / history clock / settings gear / back)."""
 
-    def __init__(self, kind, tooltip, slot, parent=None):
+    def __init__(self, kind, tooltip, slot, parent=None, checkable=False):
         super().__init__(parent)
         self.kind = kind
         self.setToolTip(tooltip)
         self.setFixedSize(28, 28)
+        if checkable:
+            self.setCheckable(True)
         self.clicked.connect(lambda *_: slot())
 
     def paintEvent(self, _event):
         t = self.tokens
+        active = self.isCheckable() and self.isChecked()
         p = self._painter()
         if self._hover or self.isDown():
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(_color(t["hover"]))
             p.drawEllipse(self.rect().adjusted(1, 1, -1, -1))
-        pen = QtGui.QPen(_color(t["ink"] if self._hover else t["muted"]), 1.6)
+        elif active:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(_color(t["soft"]))
+            p.drawEllipse(self.rect().adjusted(1, 1, -1, -1))
+        pen = QtGui.QPen(_color(t["accent"] if active else
+                               (t["ink"] if self._hover else t["muted"])), 1.6)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         p.setPen(pen)
@@ -187,10 +287,90 @@ class IconButton(_PaintedButton):
                 p.drawLine(QtCore.QPointF(0, -7.9), QtCore.QPointF(0, -5.9))
                 p.restore()
             p.drawEllipse(c, 3.9, 3.9)
-        elif self.kind == "back":  # chevron pointing right = back in RTL
+        elif self.kind == "pin":
+            # Thumbtack: top cap, tapered body, flange and needle.
+            p.drawLine(c + QtCore.QPointF(-4.2, -6.2),
+                       c + QtCore.QPointF(4.2, -6.2))
+            p.drawPolyline(QtGui.QPolygonF([
+                c + QtCore.QPointF(-2.6, -6.2),
+                c + QtCore.QPointF(-1.8, 0.8),
+                c + QtCore.QPointF(1.8, 0.8),
+                c + QtCore.QPointF(2.6, -6.2)]))
+            p.drawLine(c + QtCore.QPointF(-4.0, 0.8),
+                       c + QtCore.QPointF(4.0, 0.8))
+            p.drawLine(c + QtCore.QPointF(0, 0.8),
+                       c + QtCore.QPointF(0, 7.0))
+        elif self.kind == "back":  # chevron pointing left-to-right in RTL
             p.drawPolyline(QtGui.QPolygonF([
                 c + QtCore.QPointF(-3.4, -6), c + QtCore.QPointF(3.4, 0),
                 c + QtCore.QPointF(-3.4, 6)]))
+        p.end()
+
+
+class CapturePreviewChip(QtWidgets.QWidget):
+    """Small pill showing a thumbnail of the captured question image.
+
+    Only a 64x48 thumbnail is kept in memory; the full PNG lives solely in
+    the in-flight request.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.tokens = LIGHT
+        self._pixmap = None
+        self.setFixedHeight(30)
+        self.setFixedWidth(132)
+        self.setToolTip("سؤال از تصویر انتخاب‌شده")
+        self.hide()
+
+    def set_tokens(self, tokens):
+        self.tokens = tokens
+        self.update()
+
+    def set_image(self, data):
+        pixmap = QtGui.QPixmap()
+        if data and pixmap.loadFromData(data):
+            self._pixmap = pixmap.scaled(
+                QtCore.QSize(64, 48), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)
+            self.show()
+        else:
+            self.clear()
+
+    def clear(self):
+        self._pixmap = None
+        self.hide()
+
+    def paintEvent(self, _event):
+        t = self.tokens
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        rect = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QtGui.QPen(_color(t["line"]), 1))
+        p.setBrush(_color(t["card"]))
+        p.drawRoundedRect(rect, 15, 15)
+        thumb = QtCore.QRectF(rect.right() - 34, rect.center().y() - 11, 30, 22)
+        if self._pixmap is not None:
+            p.save()
+            path = QtGui.QPainterPath()
+            path.addRoundedRect(thumb, 5, 5)
+            p.setClipPath(path)
+            p.drawPixmap(thumb.toRect(), self._pixmap)
+            p.restore()
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(_color(t["soft"]))
+            p.drawRoundedRect(thumb, 5, 5)
+        font = QtGui.QFont(self.font())
+        font.setPixelSize(11.5)
+        font.setWeight(QtGui.QFont.Weight.Medium)
+        p.setFont(font)
+        p.setPen(_color(t["muted"]))
+        text_rect = QtCore.QRectF(rect.left() + 8, rect.top(),
+                                  thumb.left() - rect.left() - 12, rect.height())
+        p.drawText(text_rect,
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                   "سؤال از تصویر")
         p.end()
 
 
@@ -380,7 +560,7 @@ class SegmentedControl(QtWidgets.QWidget):
         p.setBrush(_color(t["track"]))
         p.drawRoundedRect(QtCore.QRectF(self.rect()), 10, 10)
         if not self._pill.isEmpty():
-            shadow = QtGui.QColor(t["shadow"])
+            shadow = _color(t["shadow"])
             p.setBrush(shadow)
             p.drawRoundedRect(self._pill.adjusted(0, 1, 0, 1), 8, 8)
             p.setBrush(_color(t["pill"]))
@@ -424,7 +604,7 @@ class SendButton(_PaintedButton):
 
 
 class _Spinner(QtWidgets.QWidget):
-    """Small rotating arc; timer runs only while visible."""
+    """Small rotating arc; coarse timer runs only while visible."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -432,7 +612,8 @@ class _Spinner(QtWidgets.QWidget):
         self.setFixedSize(26, 26)
         self._angle = 0
         self._timer = QtCore.QTimer(self)
-        self._timer.setInterval(16)
+        self._timer.setInterval(48)  # ~20 fps: smooth enough, low CPU
+        self._timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
         self._timer.timeout.connect(self._tick)
 
     def set_tokens(self, tokens):
@@ -440,7 +621,7 @@ class _Spinner(QtWidgets.QWidget):
         self.update()
 
     def _tick(self):
-        self._angle = (self._angle + 9) % 360
+        self._angle = (self._angle + 12) % 360
         self.update()
 
     def showEvent(self, event):
@@ -535,14 +716,16 @@ class AnswerWindow(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Study Helper")
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        self._pinned = True
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._pinned)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.resize(400, 580)
         self.setMinimumSize(340, 460)
+        self._answer_text = ""
         font = self.font()
         font.setFamilies(["SF Pro Text", ".AppleSystemUIFont", "Segoe UI",
-                          "Vazirmatn", "Noto Sans Arabic",
-                          "Helvetica Neue", "Arial"])
+                          "Vazirmatn", "Geeza Pro", "Noto Sans Arabic",
+                          "Tahoma", "Helvetica Neue", "Arial"])
         self.setFont(font)
         self._painted = []  # widgets that need theme tokens
         self.pages = QtWidgets.QStackedWidget()
@@ -569,6 +752,17 @@ class AnswerWindow(QtWidgets.QWidget):
         self.setStyleSheet(STYLE.format(**self.tokens))
         for widget in self._painted:
             widget.set_tokens(self.tokens)
+        self.update()
+
+    def paintEvent(self, event):
+        """Subtle zzodrive-style backdrop gradient behind the cards."""
+        painter = QtGui.QPainter(self)
+        gradient = QtGui.QLinearGradient(0, 0, 0, self.height())
+        gradient.setColorAt(0, _color(self.tokens["bg_top"]))
+        gradient.setColorAt(1, _color(self.tokens["bg_bottom"]))
+        painter.fillRect(self.rect(), gradient)
+        painter.end()
+        super().paintEvent(event)
 
     def set_theme(self, name):
         """Force 'dark'/'light' (used by screenshot tooling)."""
@@ -596,6 +790,10 @@ class AnswerWindow(QtWidgets.QWidget):
         bar = QtWidgets.QHBoxLayout(toolbar)
         bar.setContentsMargins(3, 3, 3, 3)
         bar.setSpacing(2)
+        self.pin_btn = self._register(
+            IconButton("pin", "همیشه رو بالا", self.toggle_pin, checkable=True))
+        self.pin_btn.setChecked(self._pinned)
+        bar.addWidget(self.pin_btn)
         bar.addWidget(self._register(
             IconButton("history", "تاریخچه", self.history_requested.emit)))
         bar.addWidget(self._register(
@@ -617,6 +815,19 @@ class AnswerWindow(QtWidgets.QWidget):
         self.full_btn = self.mode_buttons["explain"]
         layout.addWidget(self.segmented)
 
+        meta = QtWidgets.QHBoxLayout()
+        meta.setSpacing(6)
+        self.type_chip = QtWidgets.QLabel("")
+        self.type_chip.setObjectName("type-chip")
+        self.type_chip.setFixedHeight(26)
+        self.type_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.type_chip.hide()
+        meta.addWidget(self.type_chip)
+        self.image_chip = self._register(CapturePreviewChip())
+        meta.addWidget(self.image_chip)
+        meta.addStretch()
+        layout.addLayout(meta)
+
         layout.addWidget(self._answer_card(), 1)
 
         actions = QtWidgets.QHBoxLayout()
@@ -624,6 +835,10 @@ class AnswerWindow(QtWidgets.QWidget):
         self.new_btn = _button("سؤال جدید", self._on_new_question, "ghost")
         self.new_btn.hide()
         actions.addWidget(self.new_btn)
+        self.copy_answer_btn = _button("کپی پاسخ", self._copy_direct,
+                                       "ghost-accent")
+        self.copy_answer_btn.hide()
+        actions.addWidget(self.copy_answer_btn)
         self.copy_btn = _button("کپی جواب", self._copy, "ghost")
         self.copy_btn.hide()
         actions.addWidget(self.copy_btn)
@@ -640,13 +855,10 @@ class AnswerWindow(QtWidgets.QWidget):
 
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(10)
-        self.input = QtWidgets.QPlainTextEdit()
-        self.input.setPlaceholderText(PLACEHOLDER)
+        self.input = self._register(_Input())
+        self.input.set_placeholder_text(PLACEHOLDER)
         self.input.setFixedHeight(44)
-        self.input.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.input.installEventFilter(self)
-        _auto_direction(self.input)
         row.addWidget(self.input, 1)
         self.send_btn = self._register(SendButton(self._on_send))
         row.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -672,6 +884,9 @@ class AnswerWindow(QtWidgets.QWidget):
             "دور سؤال روی صفحه کادر بکشید، یا آن را پایین بنویسید.\n"
             "جواب مستقیم اول می‌آید، توضیح بعد از آن.",
             "muted", Qt.AlignmentFlag.AlignHCenter))
+        empty_layout.addWidget(_label(
+            "نوع سؤال را خودش تشخیص می‌دهد: تستی، ریاضی، کد، زبان، تشریحی",
+            "empty-hint", Qt.AlignmentFlag.AlignHCenter))
         empty_layout.addStretch(3)
         stack.addWidget(empty)
 
@@ -797,10 +1012,16 @@ class AnswerWindow(QtWidgets.QWidget):
     def _open_item(self, row):
         item = row.data(Qt.ItemDataRole.UserRole)
         if self.send_btn.isEnabled():
-            self.set_answer(item["answer"], item["mode"])
+            question_type = (item.get("type")
+                             or agent.detect_question_type(item["question"]))
+            self.clear_capture_preview()
+            self.set_follow_up(False)
+            self.set_answer(item["answer"], item["mode"],
+                            question_type=question_type)
             # "Simpler" applies to the live question only.
             self.simple_btn.hide()
             self.new_btn.hide()
+            self.new_question_requested.emit()
             self.show_main()
 
     def _confirm_clear(self):
@@ -825,17 +1046,57 @@ class AnswerWindow(QtWidgets.QWidget):
 
     def set_follow_up(self, active):
         """After an answer, the input becomes a follow-up box."""
-        self.input.setPlaceholderText(
+        self.input.set_placeholder_text(
             PLACEHOLDER_FOLLOW_UP if active else PLACEHOLDER)
         self.new_btn.setVisible(active)
+
+    def toggle_pin(self, pinned=None):
+        """Pin the compact window above other apps (on by default)."""
+        pinned = (not self._pinned) if pinned is None else bool(pinned)
+        self._pinned = pinned
+        self.pin_btn.setChecked(pinned)
+        self.pin_btn.setToolTip("همیشه رو بالا" if pinned
+                                else "ثابت کردن پنجره رو بالا")
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, pinned)
+        if was_visible:
+            self.show()  # re-show: changing window flags hides the window
+
+    @property
+    def is_pinned(self):
+        return self._pinned
+
+    def set_question_type(self, question_type):
+        label = agent.type_label(question_type)
+        if label:
+            self.type_chip.setText(label)
+            self.type_chip.setToolTip(f"نوع سؤال: {label}")
+            self.type_chip.show()
+            self.type_chip.adjustSize()
+            self.type_chip.updateGeometry()
+            parent = self.type_chip.parentWidget()
+            if parent is not None and parent.layout() is not None:
+                parent.layout().activate()
+        else:
+            self.type_chip.hide()
+
+    def set_capture_preview(self, image_bytes):
+        self.image_chip.set_image(image_bytes)
+
+    def clear_capture_preview(self):
+        self.image_chip.clear()
 
     def _on_new_question(self):
         self.set_follow_up(False)
         self.text.clear()
+        self._answer_text = ""
         self.card_stack.setCurrentIndex(0)
+        self.copy_answer_btn.hide()
         self.copy_btn.hide()
         self.simple_btn.hide()
-        self.status.setText("")
+        self.set_question_type(None)
+        self.clear_capture_preview()
+        self.set_status("")
         self.new_question_requested.emit()
         self.input.setFocus()
 
@@ -861,28 +1122,39 @@ class AnswerWindow(QtWidgets.QWidget):
 
     def set_status(self, message):
         self.status.setText(message)
+        self.status.setProperty("active", bool(message))
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
 
     def set_busy(self, busy):
         self.send_btn.setEnabled(not busy)
         self.capture_btn.setEnabled(not busy)
-        for button in (self.new_btn, self.copy_btn, self.simple_btn):
+        for button in (self.new_btn, self.copy_answer_btn, self.copy_btn,
+                       self.simple_btn):
             button.setEnabled(not busy)
 
-    def set_loading(self):
+    def set_loading(self, question_type=None):
         self.text.clear()
+        self._answer_text = ""
+        self.copy_answer_btn.hide()
         self.copy_btn.hide()
         self.simple_btn.hide()
+        self.new_btn.hide()
+        self.set_question_type(question_type)
         self.card_stack.setCurrentIndex(1)
-        self.status.setText("")
+        self.set_status("")
 
-    def set_answer(self, text, mode="explain"):
-        self.status.setText("")
+    def set_answer(self, text, mode="explain", question_type=None):
+        self.set_status("")
+        self._answer_text = text
         if mode in ("answer", "quick"):
             self.text.setPlainText(text)
         else:
             self.text.setMarkdown(text)
         self._polish_document()
         self.card_stack.setCurrentIndex(3)
+        self.set_question_type(question_type)
+        self.copy_answer_btn.show()
         self.copy_btn.show()
         self.simple_btn.show()
 
@@ -901,17 +1173,26 @@ class AnswerWindow(QtWidgets.QWidget):
         self.text.setTextCursor(cursor)
 
     def set_error(self, message):
+        self.copy_answer_btn.hide()
         self.copy_btn.hide()
         self.simple_btn.hide()
-        self.status.setText("")
+        self.set_status("")
         title, hint, _ = _friendly_error(message)
         self.error_title.setText(title)
         self.error_hint.setText(hint)
         self.card_stack.setCurrentIndex(2)
 
     def _copy(self):
-        QtWidgets.QApplication.clipboard().setText(self.text.toPlainText())
-        self.status.setText("کپی شد")
+        QtWidgets.QApplication.clipboard().setText(
+            self.text.toPlainText().strip())
+        self.set_status("کپی شد")
+
+    def _copy_direct(self):
+        """Copy only the direct answer (first line), not the explanation."""
+        direct = (agent.direct_answer(self._answer_text)
+                  or self.text.toPlainText().strip())
+        QtWidgets.QApplication.clipboard().setText(direct)
+        self.set_status("پاسخ کپی شد")
 
 
 def _friendly_error(message):

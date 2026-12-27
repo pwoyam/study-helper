@@ -21,6 +21,26 @@ GENERATION = {
 
 MAX_CONTEXT_TURNS = 4  # follow-up memory: last question/answer pairs
 
+# Question kinds the agent recognises, and their short Persian chips.
+TYPE_LABELS = {
+    "multiple_choice": "تستی",
+    "math": "ریاضی",
+    "code": "کد",
+    "language": "زبان",
+    "descriptive": "تشریحی",
+}
+# The model reports the type of image questions (which have no text for the
+# local heuristic) as a machine-readable tag at the end of its answer.
+_TYPE_TAG_RE = re.compile(r"\[\[\s*type\s*:\s*([\w\-]+)\s*\]\]", re.IGNORECASE)
+_TAG_ALIASES = {
+    "multiple_choice": "multiple_choice", "multiple-choice": "multiple_choice",
+    "multiplechoice": "multiple_choice", "mcq": "multiple_choice", "تستی": "multiple_choice",
+    "math": "math", "ریاضی": "math",
+    "code": "code", "programming": "code", "کد": "code",
+    "language": "language", "زبان": "language",
+    "descriptive": "descriptive", "essay": "descriptive", "تشریحی": "descriptive",
+}
+
 SYSTEM = (
     "You are an exam-answer agent. Your only job is answering exam and "
     "homework questions (often in Persian) correctly and fast. "
@@ -29,7 +49,11 @@ SYSTEM = (
     "If an image is provided, read the question from the image first; "
     "if it contains several questions, answer all of them in order. "
     "Never invent facts: if the question is unreadable, incomplete, or you "
-    "are genuinely unsure, say so briefly instead of guessing silently."
+    "are genuinely unsure, say so briefly instead of guessing silently. "
+    "After the answer itself, on a separate final line, write exactly one "
+    "machine tag of the form [[type: KEY]] where KEY is one of: "
+    "multiple_choice, math, code, language, descriptive. "
+    "The tag is metadata, not part of the answer; write nothing after it."
 )
 
 _TYPE_GUIDANCE = {
@@ -59,7 +83,8 @@ _TYPE_GUIDANCE = {
 _MODE_FORMAT = {
     "answer": (
         "Format: ONLY the final answer — the correct option, value, or a very "
-        "short phrase. No explanation, no steps, no extra text. "
+        "short phrase. No explanation, no steps, no extra text besides the "
+        "required [[type: ...]] tag line. "
         "Exception: if you are unsure or the question is unreadable, output "
         "your best answer followed by '⚠️' and a few words on why."
     ),
@@ -79,7 +104,10 @@ _MODE_FORMAT = {
 }
 
 _OPTION_RE = re.compile(
-    r"(?:^|\n)\s*(?:[الفبجد]|[abcdABCD]|[۱-۴1-4])\s*[).\-ـ:]", re.MULTILINE)
+    r"(?:^|[\s\n])(?:[الفبجد]|[abcdABCD]|[۱-۴1-4])\s*[).\-ـ:]")
+_OPTION_HINT_RE = re.compile(
+    r"کدام گزینه|گزینهٔ? (?:درست|صحیح)|which (?:option|of the following)|"
+    r"choose the (?:correct|right)", re.IGNORECASE)
 _MATH_RE = re.compile(
     r"[=+\-×÷*/^√∫∑π≤≥≠]|معادله|مشتق|انتگرال|احتمال|مثلث|زاویه|مساحت|محیط|"
     r"سرعت|شتاب|نیرو|ولتاژ|جریان|مول|جرم|حجم|توان|لگاریتم|sin|cos|tan|log")
@@ -104,7 +132,8 @@ def detect_question_type(text: str) -> str:
     text = (text or "").strip()
     if not text:
         return "unknown"
-    if len(_OPTION_RE.findall(text)) >= 3:
+    options = len(_OPTION_RE.findall(text))
+    if options >= 3 or (options >= 2 and _OPTION_HINT_RE.search(text)):
         return "multiple_choice"
     if _CODE_RE.search(text):
         return "code"
@@ -117,10 +146,55 @@ def detect_question_type(text: str) -> str:
     return "unknown"
 
 
-def build_instruction(mode: str, text: str = "", follow_up: bool = False) -> str:
+def type_label(question_type: str) -> str:
+    """Short Persian chip text for a question type ('' when unknown)."""
+    return TYPE_LABELS.get(question_type or "", "")
+
+
+def split_type_tag(text: str):
+    """Pull the model's trailing [[type: KEY]] tag out of an answer.
+
+    Returns (clean_answer, question_type_or_None). The tag is always removed
+    so it never reaches the answer card, history or clipboard.
+    """
+    text = text or ""
+    reported = None
+    for match in reversed(list(_TYPE_TAG_RE.finditer(text))):
+        key = match.group(1).strip().lower()
+        if key in _TAG_ALIASES:
+            reported = _TAG_ALIASES[key]
+            break
+    clean = _TYPE_TAG_RE.sub("", text)
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    return clean, reported
+
+
+def direct_answer(text: str) -> str:
+    """The one-line direct answer from an answer card (for «کپی پاسخ»)."""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        line = re.sub(r"^#{1,6}\s*", "", line)
+        line = re.sub(r"^[✅✔✓⚠\ufe0f👉]+\s*", "", line)
+        line = re.sub(r"^(?:[-*•]\s+)", "", line)
+        line = re.sub(
+            r"^\*{0,2}\s*(?:پاسخ|answer)\s*:\s*\*{0,2}\s*", "", line,
+            flags=re.IGNORECASE)
+        line = line.strip().strip("*`").strip()
+        if line:
+            return line
+    return ""
+
+
+def build_instruction(mode: str, text: str = "",
+                      follow_up: bool = False,
+                      question_type: str = "unknown") -> str:
     """The instruction block prepended to the user's question."""
     mode = normalize_mode(mode)
-    lines = [_TYPE_GUIDANCE[detect_question_type(text)], _MODE_FORMAT[mode]]
+    if question_type not in _TYPE_GUIDANCE or question_type == "unknown":
+        question_type = detect_question_type(text)
+    lines = [_TYPE_GUIDANCE[question_type], _MODE_FORMAT[mode]]
     if follow_up:
         lines.append(
             "This is a follow-up about the previous question/answer in this "

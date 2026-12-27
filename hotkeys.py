@@ -50,7 +50,11 @@ def _register_windows(on_capture):
 
     class _Filter(QtCore.QAbstractNativeEventFilter):
         def nativeEventFilter(self, event_type, message):
-            if event_type == b"windows_generic_MSG":
+            # A hotkey registered with hWnd=NULL arrives as a thread message
+            # (Qt may label it "windows_dispatcher_MSG") or, on some Qt
+            # builds, as "windows_generic_MSG". Accept both.
+            if event_type in (b"windows_generic_MSG",
+                              b"windows_dispatcher_MSG"):
                 msg = wintypes.MSG.from_address(int(message))
                 if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
                     on_capture()

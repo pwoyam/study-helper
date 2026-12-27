@@ -17,8 +17,10 @@ class History:
         except (OSError, ValueError):
             self.items = []
 
-    def add(self, question: str, answer: str, mode: str):
-        item = {"question": question, "answer": answer, "mode": mode}
+    def add(self, question: str, answer: str, mode: str,
+            question_type: str = ""):
+        item = {"question": question, "answer": answer, "mode": mode,
+                "type": question_type}
         self.items = [item, *self.items][:LIMIT]
         self._save()
 

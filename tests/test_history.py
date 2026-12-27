@@ -20,3 +20,10 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(reloaded.items[0]["question"], str(LIMIT + 1))
             reloaded.clear()
             self.assertEqual(History(path).items, [])
+
+    def test_question_type_is_kept(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "h.json"
+            history = History(path)
+            history.add("2+2", "4", "explain", "math")
+            self.assertEqual(History(path).items[0]["type"], "math")

@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -11,8 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from answer_window import DARK, LIGHT, AnswerWindow, _color
 from capture import ScreenCapture, _Overlay, crop_png
 from gemini_client import GeminiClient, GeminiError
+from history import History
 from main import StudyHelper
 
 QtCore.QStandardPaths.setTestModeEnabled(True)
@@ -41,6 +44,15 @@ def wait_until(condition, timeout=5):
     return condition()
 
 
+def tiny_png():
+    pixmap = QtGui.QPixmap(48, 32)
+    pixmap.fill(QtGui.QColor("#0a6fe0"))
+    buffer = QtCore.QBuffer()
+    buffer.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+    pixmap.save(buffer, "PNG")
+    return bytes(buffer.data())
+
+
 class ClientTests(unittest.TestCase):
     def test_sends_image_and_skips_thoughts(self):
         client, sent = client_returning(
@@ -58,6 +70,11 @@ class ClientTests(unittest.TestCase):
             client, _ = client_returning(status, body)
             with self.assertRaises(GeminiError):
                 client.ask(text="q")
+
+    def test_candidate_without_content_is_friendly_error(self):
+        client, _ = client_returning(200, {"candidates": [{"finishReason": "SAFETY"}]})
+        with self.assertRaises(GeminiError):
+            client.ask(text="q")
 
     def test_http_errors_are_friendly_persian_without_raw_body(self):
         html = "<!DOCTYPE html><html><title>Error 403 (Forbidden)</title></html>"
@@ -186,6 +203,139 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("Enter", helper.window.input.placeholderText())
         helper.window.set_follow_up(True)
         self.assertNotIn("Enter", helper.window.input.placeholderText())
+
+    def test_model_type_tag_sets_chip_and_is_hidden_in_answer(self):
+        client, sent = client_returning(
+            200, reply({"text": "2x\n\nچون توان پایین می‌آید.\n[[type: math]]"}))
+        helper = StudyHelper(client=client)
+        helper.ask_text("مشتق x² چیست؟", "explain")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        window = helper.window
+        self.assertEqual(window.type_chip.text(), "ریاضی")
+        self.assertFalse(window.type_chip.isHidden())
+        self.assertNotIn("[[type", window.text.toPlainText())
+        self.assertEqual(window.text.toPlainText().strip(),
+                         "2x\nچون توان پایین می‌آید.")
+        self.assertEqual(helper.history.items[0]["type"], "math")
+
+    def test_question_type_detected_from_text_during_loading(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        window = helper.window
+        window.set_loading("multiple_choice")
+        self.assertEqual(window.type_chip.text(), "تستی")
+        self.assertFalse(window.type_chip.isHidden())
+        window.set_loading("unknown")
+        self.assertTrue(window.type_chip.isHidden())
+
+    def test_history_reopen_restores_type_chip(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        with tempfile.TemporaryDirectory() as folder:
+            helper.history = History(Path(folder) / "h.json")
+            helper.history.add("print(2+2)", "4", "answer", "code")
+            helper.window.show_history(helper.history)
+            row = helper.window.history_list.item(0)
+            helper.window._open_item(row)
+            self.assertEqual(helper.window.type_chip.text(), "کد")
+            self.assertEqual(helper.window.card_stack.currentIndex(), 3)
+
+    def test_copy_direct_answer_and_full_answer(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        window = helper.window
+        window.set_answer("✅ پاسخ: گزینهٔ ب\n\nتوضیح کامل", "explain",
+                          question_type="multiple_choice")
+        window.copy_answer_btn.click()
+        self.assertEqual(QtWidgets.QApplication.clipboard().text(),
+                         "گزینهٔ ب")
+        self.assertEqual(window.status.text(), "پاسخ کپی شد")
+        window.copy_btn.click()
+        self.assertEqual(QtWidgets.QApplication.clipboard().text(),
+                         "✅ پاسخ: گزینهٔ ب\nتوضیح کامل")
+        self.assertEqual(window.status.text(), "کپی شد")
+
+    def test_error_hides_copy_buttons(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        window = helper.window
+        window.set_answer("✅ پاسخ: ب", "explain", "multiple_choice")
+        window.set_error("خطا\nدوباره تلاش کنید")
+        self.assertTrue(window.copy_answer_btn.isHidden())
+        self.assertTrue(window.copy_btn.isHidden())
+
+    def test_capture_preview_chip_and_new_question_clears_it(self):
+        client, sent = client_returning(200, reply({"text": "جواب تصویر"}))
+        helper = StudyHelper(client=client)
+        helper._on_captured(tiny_png())
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        chip = helper.window.image_chip
+        self.assertIsNotNone(chip._pixmap)
+        self.assertFalse(chip.isHidden())
+        self.assertIn("inline_data", sent[0]["contents"][-1]["parts"][1])
+        helper.window._on_new_question()
+        self.assertIsNone(chip._pixmap)
+        self.assertTrue(chip.isHidden())
+        helper.window.hide()
+
+    def test_pin_toggle_controls_stays_on_top(self):
+        window = AnswerWindow()
+        self.assertTrue(window.is_pinned)
+        self.assertTrue(window.windowFlags() & QtCore.Qt.WindowType.WindowStaysOnTopHint)
+        window.pin_btn.click()
+        self.assertFalse(window.is_pinned)
+        self.assertFalse(window.windowFlags() & QtCore.Qt.WindowType.WindowStaysOnTopHint)
+        window.pin_btn.click()
+        self.assertTrue(window.is_pinned)
+        self.assertTrue(window.windowFlags() & QtCore.Qt.WindowType.WindowStaysOnTopHint)
+
+    def test_theme_tokens_switch_light_and_dark(self):
+        window = AnswerWindow()
+        window.set_theme("dark")
+        self.assertEqual(window.tokens, DARK)
+        window.set_theme("light")
+        self.assertEqual(window.tokens, LIGHT)
+
+    def test_color_parser_handles_css_rgba(self):
+        color = _color("rgba(0,0,0,0.08)")
+        self.assertTrue(color.isValid())
+        self.assertEqual((color.red(), color.green(), color.blue()),
+                         (0, 0, 0))
+        self.assertEqual(color.alpha(), 20)
+        self.assertEqual(_color("#0a6fe0").blue(), 224)
+
+    def test_input_placeholder_is_right_aligned_and_spinner_is_coarse(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        option = helper.window.input.document().defaultTextOption()
+        self.assertTrue(option.alignment() & QtCore.Qt.AlignmentFlag.AlignRight)
+        self.assertGreaterEqual(helper.window.spinner._timer.interval(), 40)
+
+    def test_input_direction_adapts_after_typing(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        helper.window.input.setPlainText("English question")
+        APP.processEvents()
+        option = helper.window.input.document().defaultTextOption()
+        self.assertEqual(option.textDirection(),
+                         QtCore.Qt.LayoutDirection.LayoutDirectionAuto)
+        helper.window.input.clear()
+        APP.processEvents()
+        option = helper.window.input.document().defaultTextOption()
+        self.assertEqual(option.textDirection(),
+                         QtCore.Qt.LayoutDirection.RightToLeft)
+
+    def test_simplify_keeps_original_question_and_repeats_cleanly(self):
+        client, sent = client_returning(200, reply({"text": "جواب"}))
+        helper = StudyHelper(client=client)
+        helper.ask_text("سؤال اصلی", "explain")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        helper.simplify()
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        helper.simplify()
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertIn("Explain much more simply",
+                      sent[1]["contents"][-1]["parts"][0]["text"])
+        self.assertEqual(sent[2]["contents"][-1]["parts"][0]["text"].count(
+            "Explain much more simply"), 1)
+        self.assertEqual(helper.history.items[0]["question"], "سؤال اصلی")
+        self.assertEqual(helper.history.items[0]["mode"], "steps")
+
+
 
 
 class CaptureTests(unittest.TestCase):

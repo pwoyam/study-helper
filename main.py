@@ -39,8 +39,10 @@ class StudyHelper(QtCore.QObject):
         self.window = AnswerWindow()
         self.history = History()
         self._last = {}
+        self._last_type = None
         self._context = []  # (question, answer) pairs for follow-ups
         self._pending_question = ""
+        self._pending_has_image = False
         self._client = client
         self._capture = capture or ScreenCapture(parent=self)
         self._mode = "explain"
@@ -107,7 +109,11 @@ class StudyHelper(QtCore.QObject):
 
     def _place_window(self):
         geo = QtGui.QGuiApplication.primaryScreen().availableGeometry()
-        self.window.move(geo.right() - self.window.width() - 16, geo.top() + 40)
+        width, height = self.window.width(), self.window.height()
+        x = max(geo.left() + 8, geo.right() - width - 16)
+        y = min(geo.top() + 40, max(geo.top() + 8,
+                                    geo.bottom() - height - 8))
+        self.window.move(x, y)
 
     def show_window(self):
         self.window.show()
@@ -152,23 +158,32 @@ class StudyHelper(QtCore.QObject):
         question = dict(self._last)
         question["text"] = (question.get("text", "") +
                             "\n\nExplain much more simply, for a beginner.").strip()
-        last = self._last
-        self._ask("steps", **question)
-        self._last = last  # repeated clicks must not stack instructions
+        last, last_type = self._last, self._last_type
+        self._ask("steps", question.get("text", ""),
+                  question.get("image_png"), question_type=last_type,
+                  display_question=(last.get("text") or "سؤال از تصویر"))
+        self._last, self._last_type = last, last_type
 
     def _set_busy(self, busy):
         self.busy = busy
         self.window.set_busy(busy)
 
-    def _ask(self, mode, **question):
-        self.window.set_loading()
-        self._last = question
-        self._pending_question = question.get("text") or "سؤال از تصویر"
-        context = list(self._context)
+    def _ask(self, mode, text=None, image_png=None, context=None,
+             question_type=None, display_question=None):
+        text = text or ""
+        question_type = question_type or agent.detect_question_type(text)
+        self.window.set_loading(question_type)
+        self._last = {"text": text, "image_png": image_png}
+        self._last_type = question_type
+        self._pending_question = (display_question or text
+                                  or "سؤال از تصویر")
+        self._pending_has_image = bool(image_png)
+        context = list(self._context if context is None else context)
 
         def work():
             try:
-                answer = self._client.ask(mode=mode, context=context, **question)
+                answer = self._client.ask(
+                    mode=mode, text=text, image_png=image_png, context=context)
                 self.answered.emit(answer, mode)
             except GeminiError as exc:
                 self.failed.emit(str(exc))
@@ -185,6 +200,7 @@ class StudyHelper(QtCore.QObject):
         # A fresh capture starts a new question thread.
         self.new_question()
         self.window.set_follow_up(False)
+        self.window.set_capture_preview(image)
         self._ask(self._mode, image_png=image)
 
     @QtCore.Slot()
@@ -201,10 +217,15 @@ class StudyHelper(QtCore.QObject):
     @QtCore.Slot(str, str)
     def _on_answer(self, text, mode):
         self._set_busy(False)
-        self.window.set_answer(text, mode)
-        self.history.add(self._pending_question, text, agent.normalize_mode(mode))
+        clean, reported = agent.split_type_tag(text)
+        question_type = reported or self._last_type or agent.detect_question_type(
+            "" if self._pending_has_image else self._pending_question)
+        self._last_type = question_type
+        self.window.set_answer(clean, mode, question_type=question_type)
+        self.history.add(self._pending_question, clean,
+                         agent.normalize_mode(mode), question_type)
         self._context = [*self._context,
-                         (self._pending_question, text)][-agent.MAX_CONTEXT_TURNS:]
+                         (self._pending_question, clean)][-agent.MAX_CONTEXT_TURNS:]
         self.window.set_follow_up(True)
 
     @QtCore.Slot(str)
@@ -215,9 +236,18 @@ class StudyHelper(QtCore.QObject):
 
 def main():
     signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl+C quits
+    if sys.platform.startswith("win"):
+        # Own taskbar group/icon identity on Windows.
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "com.pwoyam.studyhelper")
+        except Exception:
+            pass
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("Study Helper")
     app.setOrganizationName("pwoyam")
+    app.setWindowIcon(_tray_icon())
     app.setQuitOnLastWindowClosed(False)
 
     helper = StudyHelper()
