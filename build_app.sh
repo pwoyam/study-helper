@@ -2,7 +2,9 @@
 # Builds "dist/Study Helper.app" and dist/StudyHelper.dmg (not notarized).
 set -euo pipefail
 cd "$(dirname "$0")"
-.venv/bin/python -m pip install -q 'pyinstaller>=6,<7'
+PY="${PYTHON:-python3}"
+[ -x .venv/bin/python ] || "$PY" -m venv .venv
+.venv/bin/python -m pip install -q -r requirements.txt -r requirements-build.txt
 
 mkdir -p build/icon.iconset
 QT_QPA_PLATFORM=offscreen .venv/bin/python assets/make_icon.py build/icon.png
@@ -13,12 +15,11 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns build/icon.iconset -o build/icon.icns
 
-.venv/bin/pyinstaller --noconfirm --windowed --name "Study Helper" \
-  --icon "$PWD/build/icon.icns" --osx-bundle-identifier com.pwoyam.studyhelper \
-  --collect-submodules keyring --collect-all quickmachotkey main.py
+.venv/bin/pyinstaller --noconfirm study_helper.spec
 
 stage=$(mktemp -d)
 cp -R "dist/Study Helper.app" "$stage/"
 ln -s /Applications "$stage/Applications"
 hdiutil create -quiet -volname "Study Helper" -srcfolder "$stage" -ov -format UDZO dist/StudyHelper.dmg
 rm -rf "$stage"
+echo "Done: dist/StudyHelper.dmg"
