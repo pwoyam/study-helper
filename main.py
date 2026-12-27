@@ -172,8 +172,9 @@ class StudyHelper(QtCore.QObject):
                 self.answered.emit(answer, mode)
             except GeminiError as exc:
                 self.failed.emit(str(exc))
-            except Exception as exc:  # never leave the UI stuck in loading
-                self.failed.emit(f"خطای غیرمنتظره: {exc}")
+            except Exception:  # never leave the UI stuck in loading
+                self.failed.emit(
+                    "خطای غیرمنتظره‌ای پیش آمد\nدوباره تلاش کنید.")
 
         threading.Thread(target=work, daemon=True).start()
 
