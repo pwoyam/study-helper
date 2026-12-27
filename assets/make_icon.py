@@ -8,7 +8,7 @@ image.fill(QtCore.Qt.GlobalColor.transparent)
 p = QtGui.QPainter(image)
 p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
 p.setPen(QtCore.Qt.PenStyle.NoPen)
-p.setBrush(QtGui.QColor("#0F766E"))
+p.setBrush(QtGui.QColor("#0a6fe0"))
 p.drawRoundedRect(100, 100, 824, 824, 185, 185)
 # The dashed selection frame used by the capture button.
 pen = QtGui.QPen(QtGui.QColor("#FFFFFF"), 34)
