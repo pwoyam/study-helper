@@ -11,6 +11,7 @@ for candidate in ("build/icon.icns", "build/icon.ico", "build/icon.png"):
         break
 
 hidden = [
+    "socksio",
     "keyring.backends.macOS", "keyring.backends.Windows",
     "keyring.backends.SecretService", "keyring.backends.chainer",
     "keyring.backends.libsecret", "keyring.backends.fail",

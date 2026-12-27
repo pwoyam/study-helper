@@ -40,6 +40,38 @@ def _error_for_status(status):
     return GeminiError(title, hint)
 
 
+def _error_from_response(resp):
+    """Map a non-200 response to a friendly error (never the raw body).
+
+    A 400 FAILED_PRECONDITION / "User location is not supported" is Google
+    refusing the caller's region, not a wrong API key, so it gets its own
+    message. Only `error.status` and `error.message` are read; the payload
+    itself is never shown.
+    """
+    status_code = resp.status_code
+    status, message = "", ""
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            status = str(error.get("status") or "")
+            message = str(error.get("message") or "")
+    lowered = message.lower()
+    if status_code == 400 and (
+            status.upper() == "FAILED_PRECONDITION"
+            or "location is not supported" in lowered
+            or "user location" in lowered):
+        return GeminiError(
+            "Gemini در منطقهٔ شما در دسترس نیست",
+            "Google سرویس Gemini را از کشور/منطقهٔ فعلی شما ارائه نمی‌دهد "
+            "(ایران جزو مناطق پشتیبانی‌شده نیست). اگر VPN یا پروکسی دارید، "
+            "اتصال آن را به یک منطقهٔ پشتیبانی‌شده بررسی کنید.")
+    return _error_for_status(status_code)
+
+
 class GeminiClient:
     def __init__(
         self,
@@ -51,7 +83,15 @@ class GeminiClient:
             raise GeminiError(
                 "کلید API تنظیم نشده است",
                 "در تنظیمات برنامه کلید Gemini را وارد کنید.")
-        self._http = httpx.Client(timeout=90.0, transport=transport)
+        try:
+            self._http = httpx.Client(timeout=90.0, transport=transport)
+        except (ImportError, ValueError, TypeError) as exc:
+            # e.g. a system/env SOCKS proxy without socksio, or socks://
+            raise GeminiError(
+                "اتصال به Gemini برقرار نشد",
+                "پروکسی دستگاه (مثل socks5) درست تنظیم نشده یا پشتیبانی "
+                "نمی‌شود. تنظیمات پروکسی/VPN را بررسی کنید و برنامه را "
+                "دوباره باز کنید.") from exc
 
     def ask(
         self,
@@ -81,7 +121,7 @@ class GeminiClient:
 
         if resp.status_code != 200:
             # Never surface resp.text: Google may return a raw HTML page.
-            raise _error_for_status(resp.status_code)
+            raise _error_from_response(resp)
 
         try:
             data = resp.json()
@@ -107,6 +147,11 @@ class GeminiClient:
         ).strip()
 
         if not text:
+            if candidate.get("finishReason") == "MAX_TOKENS":
+                raise GeminiError(
+                    "پاسخ به سقف طول رسید",
+                    "مدل پیش از نوشتن جواب تمام شد؛ سؤال را کوتاه‌تر بپرسید "
+                    "یا دوباره تلاش کنید.")
             raise GeminiError(
                 "مدل متنی تولید نکرد",
                 "دوباره تلاش کنید یا سؤال را جور دیگری بپرسید.")

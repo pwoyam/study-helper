@@ -57,6 +57,31 @@ class DetectTests(unittest.TestCase):
         self.assertEqual(agent.detect_question_type(
             "Which option is correct? a) one b) two"), "multiple_choice")
 
+    def test_alef_option_is_counted(self):
+        text = "\n".join(["الف) یک", "ب) دو", "ج) سه"])
+        self.assertEqual(agent.detect_question_type(text), "multiple_choice")
+        self.assertEqual(agent.detect_question_type(
+            "کدام درست است؟\nالف)یک\nب)دو\nج)سه"), "multiple_choice")
+
+    def test_false_positive_examples_from_debug_report(self):
+        # «توان» inside «می‌توان», sin inside since, log inside biology,
+        # dashes in state-of-the-art, and decimals must not look like math
+        # or options.
+        self.assertNotEqual(agent.detect_question_type(
+            "چه می‌توان گفت درباره حافظ"), "math")
+        self.assertNotEqual(agent.detect_question_type(
+            "What causes inflation since 2020"), "math")
+        self.assertNotEqual(agent.detect_question_type(
+            "Explain biology"), "math")
+        self.assertNotEqual(agent.detect_question_type(
+            "state-of-the-art چیست"), "math")
+        self.assertNotEqual(agent.detect_question_type(
+            "جرم 2.5 کیلو با سرعت 3.5 و 1.5 متر"), "multiple_choice")
+        # Real math still matches.
+        self.assertEqual(agent.detect_question_type("2*3*4 = 24"), "math")
+        self.assertEqual(agent.detect_question_type("توان دوم ۵ چیست"), "math")
+        self.assertEqual(agent.detect_question_type("sin(x) چیست؟"), "math")
+
 
 class TypeTagTests(unittest.TestCase):
     def test_labels_cover_the_five_chips(self):
@@ -107,6 +132,22 @@ class DirectAnswerTests(unittest.TestCase):
         self.assertEqual(agent.direct_answer("−۲"), "−۲")
         self.assertEqual(agent.direct_answer("\n\nاولین خط\nدوم"), "اولین خط")
         self.assertEqual(agent.direct_answer(""), "")
+
+    def test_direct_answer_code_block_returns_code_not_language(self):
+        self.assertEqual(
+            agent.direct_answer("```python\nprint(2 + 2)\n```"),
+            "print(2 + 2)")
+        self.assertEqual(
+            agent.direct_answer(
+                "```python\nfor i in range(3):\n    print(i)\n```\n\nتوضیح"),
+            "for i in range(3):\n    print(i)")
+        # Unclosed block and language-less fence still return the code.
+        self.assertEqual(
+            agent.direct_answer("```\ndef f():\n    return 1"),
+            "def f():\n    return 1")
+        # Regular answers still return their first non-empty line.
+        self.assertEqual(agent.direct_answer("x = 2 جواب است\n\nتوضیح"),
+                         "x = 2 جواب است")
 
 
 class RequestTests(unittest.TestCase):

@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,7 +14,7 @@ import httpx
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from answer_window import DARK, LIGHT, AnswerWindow, _color
-from capture import ScreenCapture, _Overlay, crop_png
+from capture import _Overlay, crop_png
 from gemini_client import GeminiClient, GeminiError
 from history import History
 from main import StudyHelper
@@ -108,6 +109,49 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(GeminiError) as caught:
             client.ask(text="q")
         self.assertNotIn("secret-host", str(caught.exception))
+
+    def test_location_not_supported_is_region_error_not_api_key(self):
+        body = {"error": {
+            "code": 400,
+            "message": "User location is not supported for the API use.",
+            "status": "FAILED_PRECONDITION",
+        }}
+        client, _ = client_returning(400, body)
+        with self.assertRaises(GeminiError) as caught:
+            client.ask(text="q")
+        error = caught.exception
+        self.assertNotIn("User location", str(error))
+        self.assertNotIn("کلید API اشتباه", str(error))
+        self.assertIn("منطقه", error.title + error.hint)
+
+    def test_plain_400_still_points_to_the_api_key(self):
+        body = {"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                          "message": "API key not valid."}}
+        client, _ = client_returning(400, body)
+        with self.assertRaises(GeminiError) as caught:
+            client.ask(text="q")
+        self.assertIn("کلید API", str(caught.exception))
+
+    def test_client_creation_with_socks5_proxy_does_not_crash(self):
+        env = {"ALL_PROXY": "socks5://127.0.0.1:1080",
+               "all_proxy": "socks5://127.0.0.1:1080"}
+        with mock.patch.dict(os.environ, env):
+            client = GeminiClient("key")
+        client._http.close()
+
+    def test_unsupported_socks_scheme_is_a_friendly_error(self):
+        env = {"ALL_PROXY": "socks://127.0.0.1:1080",
+               "all_proxy": "socks://127.0.0.1:1080"}
+        with mock.patch.dict(os.environ, env):
+            with self.assertRaises(GeminiError) as caught:
+                GeminiClient("key")
+        self.assertIn("پروکسی", str(caught.exception))
+
+    def test_empty_answer_at_token_limit_mentions_the_limit(self):
+        client, _ = client_returning(200, reply(reason="MAX_TOKENS"))
+        with self.assertRaises(GeminiError) as caught:
+            client.ask(text="q")
+        self.assertIn("سقف طول", str(caught.exception))
 
 
 class AppTests(unittest.TestCase):
@@ -335,6 +379,138 @@ class AppTests(unittest.TestCase):
         self.assertEqual(helper.history.items[0]["question"], "سؤال اصلی")
         self.assertEqual(helper.history.items[0]["mode"], "steps")
 
+    def test_follow_up_and_simplify_after_image_keep_inline_data(self):
+        client, sent = client_returning(200, reply({"text": "ب"}))
+        helper = StudyHelper(client=client)
+        helper._on_captured(tiny_png())
+        self.assertTrue(wait_until(
+            lambda: len(sent) == 1
+            and helper.window.card_stack.currentIndex() == 3))
+        self.assertIn("inline_data", sent[0]["contents"][-1]["parts"][1])
+        helper.ask_text("چرا؟", "explain")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertTrue(any("inline_data" in part
+                            for part in sent[1]["contents"][-1]["parts"]))
+        # History title is the follow-up text, not the image placeholder.
+        self.assertEqual(helper.history.items[0]["question"], "چرا؟")
+        self.assertEqual(helper.history.items[1]["question"], "سؤال از تصویر")
+        helper.simplify()
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertTrue(any("inline_data" in part
+                            for part in sent[2]["contents"][-1]["parts"]))
+        # Opening a history item starts a fresh thread: no image is attached.
+        helper.window.show_history(helper.history)
+        helper.window._open_item(helper.window.history_list.item(0))
+        helper.ask_text("سؤال بعد از تاریخچه", "explain")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertFalse(any("inline_data" in part
+                             for part in sent[3]["contents"][-1]["parts"]))
+        # «سؤال جدید» clears the thread image too.
+        helper.window._on_new_question()
+        helper.ask_text("سؤال متنی", "explain")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertFalse(any("inline_data" in part
+                             for part in sent[4]["contents"][-1]["parts"]))
+        helper.window.hide()
+
+    def test_markdown_keeps_math_html_and_dunders_intact(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        window = helper.window
+        text = ("✅ پاسخ: 2*3*4 = 24\n\nتگ <div> چیست؟ و __init__\n\n"
+                "```python\nprint(2*3)\n```")
+        window.set_answer(text, "explain")
+        shown = window.text.toPlainText()
+        self.assertIn("2*3*4 = 24", shown)
+        self.assertIn("<div>", shown)
+        self.assertIn("__init__", shown)
+        self.assertIn("print(2*3)", shown)
+        window.copy_btn.click()
+        copied = QtWidgets.QApplication.clipboard().text()
+        self.assertIn("2*3*4 = 24", copied)
+        self.assertIn("<div>", copied)
+        self.assertIn("__init__", copied)
+        # Intentional **bold** from the model still renders as bold text.
+        window.set_answer("**پاسخ:** 4", "explain")
+        plain = window.text.toPlainText()
+        self.assertNotIn("**", plain)
+        self.assertIn("پاسخ: 4", plain)
+
+    def test_failed_follow_up_restores_new_button_input_and_retry(self):
+        calls = []
+
+        def handler(request):
+            calls.append(json.loads(request.content))
+            if len(calls) == 1:
+                return httpx.Response(200, json=reply({"text": "جواب اول"}))
+            if len(calls) == 2:
+                return httpx.Response(500, json={"error": {"message": "x"}})
+            return httpx.Response(200, json=reply({"text": "جواب دوم"}))
+
+        client = GeminiClient("key", transport=httpx.MockTransport(handler))
+        helper = StudyHelper(client=client)
+        helper.ask_text("سؤال اول", "explain")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertTrue(helper.window.new_btn.isVisibleTo(helper.window))
+        helper.window.input.setPlainText("چرا؟")
+        helper.window._on_send()
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertEqual(helper.window.card_stack.currentIndex(), 2)
+        self.assertTrue(helper.window.new_btn.isVisibleTo(helper.window))
+        self.assertEqual(helper.window.input.toPlainText(), "چرا؟")
+        self.assertFalse(helper.window.retry_btn.isHidden())
+        helper.window.retry_btn.click()
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(helper.window.card_stack.currentIndex(), 3)
+        self.assertEqual(helper.window.text.toPlainText().strip(), "جواب دوم")
+
+    def test_first_question_failure_offers_retry_and_restores_text(self):
+        calls = []
+
+        def handler(request):
+            calls.append(1)
+            if len(calls) == 1:
+                return httpx.Response(503, json={"error": {"message": "busy"}})
+            return httpx.Response(200, json=reply({"text": "جواب"}))
+
+        client = GeminiClient("key", transport=httpx.MockTransport(handler))
+        helper = StudyHelper(client=client)
+        helper.ask_text("سؤال اول", "explain")
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertTrue(helper.window.new_btn.isHidden())
+        self.assertEqual(helper.window.input.toPlainText(), "سؤال اول")
+        self.assertFalse(helper.window.retry_btn.isHidden())
+        helper.window.retry_btn.click()
+        self.assertTrue(wait_until(lambda: not helper.busy))
+        self.assertEqual(helper.window.card_stack.currentIndex(), 3)
+        self.assertEqual(helper.window.text.toPlainText().strip(), "جواب")
+        self.assertTrue(helper.window.new_btn.isVisibleTo(helper.window))
+
+    def test_start_with_broken_proxy_shows_error_instead_of_crashing(self):
+        helper = StudyHelper(client=None)
+        helper._setup_tray = lambda: None
+        env = {"ALL_PROXY": "socks://127.0.0.1:1080",
+               "all_proxy": "socks://127.0.0.1:1080"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("keystore.load_key", return_value="key"), \
+                mock.patch("hotkeys.register_hotkey",
+                           side_effect=ImportError):
+            helper.start()
+        self.assertIsNone(helper._client)
+        self.assertEqual(helper.window.card_stack.currentIndex(), 2)
+        self.assertIn("اتصال", helper.window.error_title.text())
+        helper.window.hide()
+
+    def test_history_screen_ignores_malformed_saved_file(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "h.json"
+            path.write_text(json.dumps([{"q": 1}]), encoding="utf-8")
+            helper.history = History(path)
+            helper.window.show_history(helper.history)
+            self.assertEqual(helper.window.history_list.count(), 0)
+            self.assertTrue(helper.window.history_empty.isVisibleTo(helper.window))
+
 
 
 
@@ -377,6 +553,41 @@ class CaptureTests(unittest.TestCase):
         pixmap.fill(QtGui.QColor("red"))
         self.assertTrue(crop_png(pixmap, QtCore.QRect(0, 0, 20, 20)))
         self.assertEqual(crop_png(pixmap, QtCore.QRect(0, 0, 4, 4)), b"")
+
+    def test_crop_spans_two_screens(self):
+        events = []
+        left = QtGui.QPixmap(100, 100)
+        left.fill(QtGui.QColor("#ff0000"))
+        right = QtGui.QPixmap(100, 100)
+        right.fill(QtGui.QColor("#0000ff"))
+        overlay = _Overlay([
+            (QtCore.QRect(0, 0, 100, 100), left),
+            (QtCore.QRect(100, 0, 100, 100), right),
+        ], lambda image: events.append(image))
+        # 180px selection crossing the border between the two screens.
+        self.drag(overlay, QtCore.QPoint(10, 10), QtCore.QPoint(189, 89))
+        self.assertEqual(len(events), 1)
+        image = QtGui.QImage()
+        self.assertTrue(image.loadFromData(events[0], "PNG"))
+        self.assertEqual((image.width(), image.height()), (180, 80))
+        self.assertEqual(image.pixelColor(0, 0).name(), "#ff0000")
+        self.assertEqual(image.pixelColor(179, 79).name(), "#0000ff")
+        self.assertEqual(image.pixelColor(89, 40).name(), "#ff0000")
+        self.assertEqual(image.pixelColor(90, 40).name(), "#0000ff")
+
+    def test_overlay_paints_selection_region(self):
+        events = []
+        pixmap = QtGui.QPixmap(200, 100)
+        pixmap.fill(QtGui.QColor("#ff0000"))
+        overlay = _Overlay([(QtCore.QRect(0, 0, 200, 100), pixmap)],
+                           lambda image: events.append(image))
+        overlay._set_rect(QtCore.QRect(10, 10, 50, 30))
+        canvas = QtGui.QPixmap(200, 100)
+        overlay.render(canvas)
+        rendered = canvas.toImage()
+        # Inside the selection stays full red; outside is dimmed.
+        self.assertEqual(rendered.pixelColor(20, 20).red(), 255)
+        self.assertLess(rendered.pixelColor(150, 60).red(), 255)
 
 
 if __name__ == "__main__":

@@ -46,6 +46,8 @@ SYSTEM = (
     "homework questions (often in Persian) correctly and fast. "
     "Answer in the language of the question. "
     "Write formulas as plain Unicode text, never LaTeX. "
+    "Put any code or code snippet inside a fenced code block (triple "
+    "backticks, with the language), and never output raw HTML. "
     "If an image is provided, read the question from the image first; "
     "if it contains several questions, answer all of them in order. "
     "Never invent facts: if the question is unreadable, incomplete, or you "
@@ -103,14 +105,26 @@ _MODE_FORMAT = {
     ),
 }
 
+# An option marker: a Persian/Latin letter or a small number at a word
+# start, followed by ) . - : ـ. A dot between digits (2.5) is a decimal, not
+# an option.
 _OPTION_RE = re.compile(
-    r"(?:^|[\s\n])(?:[الفبجد]|[abcdABCD]|[۱-۴1-4])\s*[).\-ـ:]")
+    r"(?:^|\s)(?:الف|ب|ج|د|[a-dA-D]|[۱-۴1-4])\s*"
+    r"(?:[):ـ\-]|\.(?!\d))")
 _OPTION_HINT_RE = re.compile(
     r"کدام گزینه|گزینهٔ? (?:درست|صحیح)|which (?:option|of the following)|"
     r"choose the (?:correct|right)", re.IGNORECASE)
+# Math operators count only between two numbers (so "state-of-the-art" is
+# not math), and keywords are matched as whole words / with a ZWNJ guard so
+# "می‌توان", "since" (sin) or "biology" (log) do not trigger math.
+_DIGITS = r"0-9۰-۹٠-٩"
 _MATH_RE = re.compile(
-    r"[=+\-×÷*/^√∫∑π≤≥≠]|معادله|مشتق|انتگرال|احتمال|مثلث|زاویه|مساحت|محیط|"
-    r"سرعت|شتاب|نیرو|ولتاژ|جریان|مول|جرم|حجم|توان|لگاریتم|sin|cos|tan|log")
+    r"[=^×÷√∫∑π≤≥≠]"
+    rf"|(?<=[{_DIGITS}])\s*[+\-*/]\s*(?=[{_DIGITS}])"
+    r"|(?<![\w\u200c\u200d])توان(?!\w)"
+    r"|(?<![A-Za-z])(?:sin|cos|tan|log)(?![A-Za-z])"
+    r"|معادله|مشتق|انتگرال|احتمال|مثلث|زاویه|مساحت|محیط|"
+    r"سرعت|شتاب|نیرو|ولتاژ|جریان|مول|جرم|حجم|لگاریتم")
 _CODE_RE = re.compile(
     r"```|def |class |print\(|for\s+\w+\s+in|#include|function\s|console\.|"
     r"خروجی (?:برنامه|کد)|کدنویسی|الگوریتم")
@@ -169,9 +183,36 @@ def split_type_tag(text: str):
     return clean, reported
 
 
+def _leading_code_block(lines):
+    """Content of a fenced code block that starts the answer, else None."""
+    index = 0
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index >= len(lines):
+        return None
+    first = lines[index].strip()
+    if not first.startswith("```"):
+        return None
+    fence = first[:len(first) - len(first.lstrip("`"))]
+    rest = first[len(fence):]
+    if rest.endswith(fence) and rest[:-len(fence)].strip():
+        return rest[:-len(fence)].strip()
+    body = []
+    for line in lines[index + 1:]:
+        if line.strip().startswith(fence):
+            break
+        body.append(line)
+    code = "\n".join(body).strip("\n")
+    return code or None
+
+
 def direct_answer(text: str) -> str:
     """The one-line direct answer from an answer card (for «کپی پاسخ»)."""
-    for line in (text or "").splitlines():
+    lines = (text or "").splitlines()
+    code = _leading_code_block(lines)
+    if code:
+        return code
+    for line in lines:
         line = line.strip()
         if not line:
             continue
@@ -214,6 +255,11 @@ def build_contents(mode, text="", image_png=None, context=()):
         contents.append({"role": "user", "parts": [{"text": question}]})
         contents.append({"role": "model", "parts": [{"text": answer}]})
     instruction = build_instruction(mode, text, follow_up=bool(contents))
+    if image_png and contents:
+        instruction += (
+            "\nThe attached image is the original question from the first "
+            "turn of this conversation."
+        )
     prompt = f"{instruction}\n\nQuestion: {text}" if text else instruction
     parts = [{"text": prompt}]
     if image_png:

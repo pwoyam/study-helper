@@ -146,6 +146,50 @@ def _auto_direction(editor):
     document.setDefaultTextOption(option)
 
 
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_BOLD_RE = re.compile(r"(\*\*[^*\n]+?\*\*)")
+_INLINE_CODE_RE = re.compile(r"(`+[^`\n]*`+)")
+MARKDOWN_FEATURES = (
+    QtGui.QTextDocument.MarkdownFeature.MarkdownDialectGitHub
+    | QtGui.QTextDocument.MarkdownFeature.MarkdownNoHTML
+)
+
+
+def _escape_plain(text):
+    """Escape literal * and _ but keep the model's **bold** spans."""
+    parts = _BOLD_RE.split(text)
+    for index in range(0, len(parts), 2):
+        parts[index] = parts[index].replace("_", "\\_").replace("*", "\\*")
+    return "".join(parts)
+
+
+def _escape_markdown(text):
+    """Make answer text safe for Qt's markdown renderer.
+
+    Fenced code blocks and inline `code` spans stay untouched; **bold** spans
+    stay bold; every other * and _ is escaped so `2*3*4 = 24` and `__init__`
+    render intact. Raw HTML is blocked separately with MarkdownNoHTML.
+    """
+    out = []
+    fence = None
+    for line in text.splitlines(keepends=True):
+        match = _FENCE_RE.match(line)
+        if match:
+            marker = match.group(1)
+            if fence is None:
+                fence = marker
+            elif marker[0] == fence[0] and len(marker) >= len(fence):
+                fence = None
+            out.append(line)
+            continue
+        if fence is not None:
+            out.append(line)
+            continue
+        for index, piece in enumerate(_INLINE_CODE_RE.split(line)):
+            out.append(piece if index % 2 else _escape_plain(piece))
+    return "".join(out)
+
+
 class _Input(QtWidgets.QPlainTextEdit):
     """Compact composer whose Persian placeholder follows RTL alignment.
 
@@ -163,8 +207,9 @@ class _Input(QtWidgets.QPlainTextEdit):
         self._sync_direction()
 
     def _on_text_changed(self):
-        self.viewport().update()
         empty = self.document().isEmpty()
+        if empty or empty != self._empty_state:
+            self.viewport().update()
         if empty != self._empty_state:
             self._empty_state = empty
             # Re-apply after the insertion finishes so the block relayouts.
@@ -444,7 +489,6 @@ class CaptureButton(_PaintedButton):
         p.setFont(font)
         metrics = QtGui.QFontMetricsF(font)
         widths = [max(22.0, metrics.horizontalAdvance(k) + 12) for k in self.keys]
-        total = sum(widths) + 5 * (len(widths) - 1)
         x = rect.left() + 14
         y = rect.center().y() - 11
         for key, width in zip(self.keys, widths):
@@ -712,6 +756,7 @@ class AnswerWindow(QtWidgets.QWidget):
     simplify_requested = QtCore.Signal()
     history_requested = QtCore.Signal()
     new_question_requested = QtCore.Signal()
+    retry_requested = QtCore.Signal()
 
     def __init__(self):
         super().__init__()
@@ -913,6 +958,11 @@ class AnswerWindow(QtWidgets.QWidget):
         error_layout.addWidget(self.error_title)
         self.error_hint = _label("", "muted", Qt.AlignmentFlag.AlignHCenter)
         error_layout.addWidget(self.error_hint)
+        self.retry_btn = _button("تلاش دوباره",
+                                 self.retry_requested.emit, "primary")
+        self.retry_btn.hide()
+        error_layout.addWidget(self.retry_btn, 0,
+                               Qt.AlignmentFlag.AlignHCenter)
         error_layout.addStretch(3)
         stack.addWidget(error)
 
@@ -994,7 +1044,9 @@ class AnswerWindow(QtWidgets.QWidget):
         self.clear_btn.setText("پاک کردن تاریخچه")
         self.history_list.clear()
         for item in history.items:
-            question = item["question"][:60]
+            if not isinstance(item, dict):
+                continue
+            question = str(item.get("question", ""))[:60]
             row = QtWidgets.QListWidgetItem(question)
             if question[:1].isascii() and question[:1].isalpha():
                 # Isolate LTR text so it does not render reversed in RTL.
@@ -1003,20 +1055,22 @@ class AnswerWindow(QtWidgets.QWidget):
                                      | Qt.AlignmentFlag.AlignVCenter)
             row.setData(Qt.ItemDataRole.UserRole, item)
             self.history_list.addItem(row)
-        empty = not history.items
+        empty = self.history_list.count() == 0
         self.history_list.setVisible(not empty)
         self.history_empty.setVisible(empty)
         self.clear_btn.setVisible(not empty)
         self.pages.setCurrentIndex(2)
 
     def _open_item(self, row):
-        item = row.data(Qt.ItemDataRole.UserRole)
+        item = row.data(Qt.ItemDataRole.UserRole) or {}
         if self.send_btn.isEnabled():
+            question = item.get("question", "")
             question_type = (item.get("type")
-                             or agent.detect_question_type(item["question"]))
+                             or agent.detect_question_type(question))
             self.clear_capture_preview()
             self.set_follow_up(False)
-            self.set_answer(item["answer"], item["mode"],
+            self.set_answer(item.get("answer", ""),
+                            item.get("mode", "explain"),
                             question_type=question_type)
             # "Simpler" applies to the live question only.
             self.simple_btn.hide()
@@ -1094,6 +1148,7 @@ class AnswerWindow(QtWidgets.QWidget):
         self.copy_answer_btn.hide()
         self.copy_btn.hide()
         self.simple_btn.hide()
+        self.retry_btn.hide()
         self.set_question_type(None)
         self.clear_capture_preview()
         self.set_status("")
@@ -1121,6 +1176,8 @@ class AnswerWindow(QtWidgets.QWidget):
             self.key_saved.emit(key)
 
     def set_status(self, message):
+        if self.status.text() == message:
+            return
         self.status.setText(message)
         self.status.setProperty("active", bool(message))
         self.status.style().unpolish(self.status)
@@ -1140,6 +1197,7 @@ class AnswerWindow(QtWidgets.QWidget):
         self.copy_btn.hide()
         self.simple_btn.hide()
         self.new_btn.hide()
+        self.retry_btn.hide()
         self.set_question_type(question_type)
         self.card_stack.setCurrentIndex(1)
         self.set_status("")
@@ -1150,10 +1208,12 @@ class AnswerWindow(QtWidgets.QWidget):
         if mode in ("answer", "quick"):
             self.text.setPlainText(text)
         else:
-            self.text.setMarkdown(text)
+            self.text.document().setMarkdown(
+                _escape_markdown(text), MARKDOWN_FEATURES)
         self._polish_document()
         self.card_stack.setCurrentIndex(3)
         self.set_question_type(question_type)
+        self.retry_btn.hide()
         self.copy_answer_btn.show()
         self.copy_btn.show()
         self.simple_btn.show()
@@ -1172,10 +1232,11 @@ class AnswerWindow(QtWidgets.QWidget):
         cursor.setPosition(0)
         self.text.setTextCursor(cursor)
 
-    def set_error(self, message):
+    def set_error(self, message, retryable=False):
         self.copy_answer_btn.hide()
         self.copy_btn.hide()
         self.simple_btn.hide()
+        self.retry_btn.setVisible(bool(retryable))
         self.set_status("")
         title, hint, _ = _friendly_error(message)
         self.error_title.setText(title)
