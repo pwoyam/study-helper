@@ -51,6 +51,7 @@ class StudyHelper(QtCore.QObject):
         self._mode = "explain"
         self.busy = False
         self._capturing = False
+        self._capture_loading_shown = False
         self._hotkey = None
         self._tray = None
 
@@ -65,6 +66,8 @@ class StudyHelper(QtCore.QObject):
         self._capture.captured.connect(self._on_captured)
         self._capture.cancelled.connect(self._on_cancelled)
         self._capture.failed.connect(self._on_capture_failed)
+        if hasattr(self._capture, "selection_made"):
+            self._capture.selection_made.connect(self._on_selection_made)
         self.answered.connect(self._on_answer)
         self.failed.connect(self._on_failed)
 
@@ -161,6 +164,7 @@ class StudyHelper(QtCore.QObject):
         self._set_busy(True)
         self._capturing = True
         self.window.hide()
+        self._capture_loading_shown = False
         # Give the OS time to remove our window from the screen.
         QtCore.QTimer.singleShot(200, self._capture.start)
 
@@ -233,9 +237,22 @@ class StudyHelper(QtCore.QObject):
 
         threading.Thread(target=work, daemon=True).start()
 
+    @QtCore.Slot()
+    def _on_selection_made(self):
+        """The overlay is hidden; show the loading state right away.
+
+        PNG encoding and the Gemini request both run off the UI thread, so the
+        spinner stays responsive while the capture finishes.
+        """
+        self._capture_loading_shown = True
+        self.show_window()
+        self.window.show_main()
+        self.window.set_loading("unknown")
+
     @QtCore.Slot(bytes)
     def _on_captured(self, image):
         self._capturing = False
+        self._capture_loading_shown = False
         self.show_window()
         # A fresh capture starts a new question thread.
         self.new_question()
@@ -248,6 +265,15 @@ class StudyHelper(QtCore.QObject):
     def _on_cancelled(self):
         self._capturing = False
         self._set_busy(False)
+        if self._capture_loading_shown:
+            # A valid selection vanished before its PNG could be encoded
+            # (e.g. save failure): fall back to the empty card, not a stuck
+            # spinner.
+            self._capture_loading_shown = False
+            self.window.show_main()
+            self.window.card_stack.setCurrentIndex(0)
+            self.window.clear_capture_preview()
+            self.window.set_follow_up(False)
         self.show_window()
 
     @QtCore.Slot(str)

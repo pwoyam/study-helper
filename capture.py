@@ -6,12 +6,29 @@ emitted as PNG bytes. No external tools, no polling: the overlay exists
 only while selecting.
 """
 import sys
+import threading
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 Qt = QtCore.Qt
 MIN_SIZE = 8  # ignore accidental clicks / tiny drags
 OVERLAY_PAD = 8  # repaint margin around the selection (pen + rounded corner)
+MAX_CAPTURE_SIDE = 1600  # cap Retina crops before PNG encoding / upload
+
+
+def _encode_image(image: QtGui.QImage) -> bytes:
+    """Scale oversized crop and encode PNG. Safe off the GUI thread."""
+    if image.isNull():
+        return b""
+    if max(image.width(), image.height()) > MAX_CAPTURE_SIDE:
+        image = image.scaled(
+            MAX_CAPTURE_SIDE, MAX_CAPTURE_SIDE,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation)
+    buffer = QtCore.QBuffer()
+    buffer.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+    image.save(buffer, "PNG")
+    return bytes(buffer.data())
 
 
 def crop_png(pixmap: QtGui.QPixmap, rect: QtCore.QRect) -> bytes:
@@ -50,6 +67,13 @@ def has_screen_recording_permission() -> bool:
 class _Overlay(QtWidgets.QWidget):
     """Fullscreen frozen screenshot with a drag-to-select rectangle."""
 
+    # Delivered from the background PNG-encode thread; queued onto the GUI
+    # thread so the callback always runs where widgets live.
+    encoded = QtCore.Signal(bytes)
+    # Emitted on the GUI thread right after the overlay is hidden, before the
+    # worker thread finishes PNG encoding, so the app can show its spinner.
+    selection_made = QtCore.Signal()
+
     def __init__(self, shots, on_done):
         # shots: list of (geometry in logical px, QPixmap at device px)
         super().__init__(None, Qt.WindowType.FramelessWindowHint
@@ -59,6 +83,9 @@ class _Overlay(QtWidgets.QWidget):
         self._on_done = on_done
         self._origin = None
         self._rect = QtCore.QRect()
+        self._closing = False
+        self.encoded.connect(self._on_encoded,
+                             Qt.ConnectionType.QueuedConnection)
         bounds = QtCore.QRect()
         for geometry, _ in shots:
             bounds = bounds.united(geometry)
@@ -145,16 +172,55 @@ class _Overlay(QtWidgets.QWidget):
         rect = QtCore.QRect(
             self._origin, event.position().toPoint()).normalized()
         self._origin = None
-        self._finish(self._crop(rect))
+        if rect.width() < MIN_SIZE or rect.height() < MIN_SIZE:
+            self._finish(b"")
+            return
+        # Unfreeze the screen first: compose the QImage (fast), drop the
+        # frozen screen pixmaps, then encode PNG in a worker thread. Doing
+        # PNG encode synchronously here blocked the UI thread for seconds on
+        # Retina screens while the frozen overlay stayed visible.
+        self.hide()
+        image = self._compose(rect)
+        self._shots = []
+        if image is None:
+            self._finish(b"")
+            return
+        threading.Thread(
+            target=self._encode_in_background, args=(image,),
+            name="capture-encode", daemon=True).start()
+        self.selection_made.emit()
+
+    def _encode_in_background(self, image):
+        try:
+            data = _encode_image(image)
+        except Exception:
+            data = b""
+        try:
+            self.encoded.emit(data)
+        except RuntimeError:
+            pass  # overlay was destroyed while the app was quitting
+
+    @QtCore.Slot(bytes)
+    def _on_encoded(self, image):
+        if self._closing:
+            return
+        self._finish(image)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self._finish(b"")
 
     def _crop(self, rect):
-        """Crop across screens: composite the selected area at device px."""
-        if rect.width() < MIN_SIZE or rect.height() < MIN_SIZE:
+        """Crop across screens and return PNG bytes (synchronous helper)."""
+        image = self._compose(rect)
+        if image is None:
             return b""
+        return _encode_image(image)
+
+    def _compose(self, rect):
+        """Composite the selected area at device px into a QImage."""
+        if rect.width() < MIN_SIZE or rect.height() < MIN_SIZE:
+            return None
         # Use the scale of the screen holding most of the selection.
         scale, best_area = 1.0, 0
         for geometry, pixmap in self._shots:
@@ -164,7 +230,7 @@ class _Overlay(QtWidgets.QWidget):
                 best_area = area.width() * area.height()
                 scale = pixmap.width() / max(geometry.width(), 1)
         if best_area <= 0:
-            return b""
+            return None
         width = max(1, round(rect.width() * scale))
         height = max(1, round(rect.height() * scale))
         image = QtGui.QImage(width, height,
@@ -193,14 +259,15 @@ class _Overlay(QtWidgets.QWidget):
             painter.drawPixmap(dst, pixmap, src)
         painter.end()
         if image.width() < MIN_SIZE or image.height() < MIN_SIZE:
-            return b""
-        buffer = QtCore.QBuffer()
-        buffer.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
-        image.save(buffer, "PNG")
-        return bytes(buffer.data())
+            return None
+        return image
 
     def _finish(self, image):
+        if self._closing:
+            return
+        self._closing = True
         self.hide()
+        self._shots = []
         self.deleteLater()
         self._on_done(image)
 
@@ -209,6 +276,7 @@ class ScreenCapture(QtCore.QObject):
     captured = QtCore.Signal(bytes)
     cancelled = QtCore.Signal()
     failed = QtCore.Signal(str)
+    selection_made = QtCore.Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -233,6 +301,7 @@ class ScreenCapture(QtCore.QObject):
             self.failed.emit(f"گرفتن تصویر از صفحه ناموفق بود. {hint}")
             return
         self._overlay = _Overlay(shots, self._on_done)
+        self._overlay.selection_made.connect(self.selection_made)
         self._overlay.show_overlay()
 
     def _on_done(self, image):

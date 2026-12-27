@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
 from PySide6 import QtCore, QtGui, QtWidgets
 
+import capture
 from answer_window import DARK, LIGHT, AnswerWindow, _color
 from capture import _Overlay, crop_png
 from gemini_client import GeminiClient, GeminiError
@@ -501,6 +503,21 @@ class AppTests(unittest.TestCase):
         self.assertIn("اتصال", helper.window.error_title.text())
         helper.window.hide()
 
+    def test_selection_made_shows_loading_state_immediately(self):
+        helper = StudyHelper(client=client_returning(200, {})[0])
+        helper.window.hide()
+        helper._capturing = True
+        helper._set_busy(True)
+        helper._on_selection_made()
+        self.assertTrue(helper.window.isVisible())
+        self.assertEqual(helper.window.card_stack.currentIndex(), 1)
+        self.assertTrue(helper.busy)
+        # Encode failure/cancel after selection must not leave a stuck spinner.
+        helper._on_cancelled()
+        self.assertEqual(helper.window.card_stack.currentIndex(), 0)
+        self.assertFalse(helper.busy)
+        helper.window.hide()
+
     def test_history_screen_ignores_malformed_saved_file(self):
         helper = StudyHelper(client=client_returning(200, {})[0])
         with tempfile.TemporaryDirectory() as folder:
@@ -534,7 +551,7 @@ class CaptureTests(unittest.TestCase):
         events = []
         overlay = self.make_overlay(events)
         self.drag(overlay, QtCore.QPoint(10, 10), QtCore.QPoint(110, 60))
-        self.assertEqual(len(events), 1)
+        self.assertTrue(wait_until(lambda: len(events) == 1))
         self.assertTrue(events[0].startswith(b"\x89PNG"))
 
     def test_tiny_drag_and_escape_cancel(self):
@@ -566,7 +583,7 @@ class CaptureTests(unittest.TestCase):
         ], lambda image: events.append(image))
         # 180px selection crossing the border between the two screens.
         self.drag(overlay, QtCore.QPoint(10, 10), QtCore.QPoint(189, 89))
-        self.assertEqual(len(events), 1)
+        self.assertTrue(wait_until(lambda: len(events) == 1))
         image = QtGui.QImage()
         self.assertTrue(image.loadFromData(events[0], "PNG"))
         self.assertEqual((image.width(), image.height()), (180, 80))
@@ -574,6 +591,73 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(image.pixelColor(179, 79).name(), "#0000ff")
         self.assertEqual(image.pixelColor(89, 40).name(), "#ff0000")
         self.assertEqual(image.pixelColor(90, 40).name(), "#0000ff")
+
+    def test_release_hides_overlay_before_background_png_encode(self):
+        events = []
+        pixmap = QtGui.QPixmap(200, 100)
+        pixmap.fill(QtGui.QColor("#0a6fe0"))
+        overlay = _Overlay([(QtCore.QRect(0, 0, 200, 100), pixmap)],
+                           lambda image: events.append(image))
+        selected = []
+        overlay.selection_made.connect(lambda: selected.append(1))
+        overlay.show()
+        APP.processEvents()
+        self.assertTrue(overlay.isVisible())
+        entered, release = threading.Event(), threading.Event()
+        worker_threads = []
+        real_encode = capture._encode_image
+
+        def slow_encode(image):
+            worker_threads.append(threading.get_ident())
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test gate timed out")
+            return real_encode(image)
+
+        with mock.patch.object(capture, "_encode_image", slow_encode):
+            self.drag(overlay, QtCore.QPoint(10, 10), QtCore.QPoint(110, 60))
+            self.assertTrue(entered.wait(2))
+            # Overlay is gone and the event loop is free even though the PNG
+            # encoder is still blocked in the worker thread.
+            self.assertFalse(overlay.isVisible())
+            self.assertEqual(selected, [1])
+            self.assertFalse(events)
+            APP.processEvents()
+            self.assertFalse(events)
+            self.assertNotEqual(worker_threads[0], threading.main_thread().ident)
+            release.set()
+            self.assertTrue(wait_until(lambda: len(events) == 1))
+        self.assertTrue(events[0].startswith(b"\x89PNG"))
+
+    def test_large_crops_capped_to_1600_and_small_untouched(self):
+        big = QtGui.QPixmap(2400, 1200)
+        big.fill(QtGui.QColor("#123456"))
+        overlay = _Overlay([(QtCore.QRect(0, 0, 2400, 1200), big)],
+                           lambda image: None)
+        data = overlay._crop(QtCore.QRect(0, 0, 2400, 1200))
+        image = QtGui.QImage()
+        self.assertTrue(image.loadFromData(data, "PNG"))
+        self.assertEqual((image.width(), image.height()), (1600, 800))
+
+        # Retina 2x capture: 1600x800 logical selection is 3200x1600 device px.
+        retina = QtGui.QPixmap(3200, 1600)
+        retina.fill(QtGui.QColor("#654321"))
+        overlay = _Overlay([(QtCore.QRect(0, 0, 1600, 800), retina)],
+                           lambda image: None)
+        data = overlay._crop(QtCore.QRect(0, 0, 1600, 800))
+        image = QtGui.QImage()
+        self.assertTrue(image.loadFromData(data, "PNG"))
+        self.assertEqual((image.width(), image.height()), (1600, 800))
+
+        # Direct _crop stays synchronous and small crops keep exact size.
+        small = QtGui.QPixmap(180, 80)
+        small.fill(QtGui.QColor("#0a6fe0"))
+        overlay = _Overlay([(QtCore.QRect(0, 0, 180, 80), small)],
+                           lambda image: None)
+        data = overlay._crop(QtCore.QRect(0, 0, 180, 80))
+        image = QtGui.QImage()
+        self.assertTrue(image.loadFromData(data, "PNG"))
+        self.assertEqual((image.width(), image.height()), (180, 80))
 
     def test_overlay_paints_selection_region(self):
         events = []
