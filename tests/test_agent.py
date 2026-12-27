@@ -1,0 +1,82 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import agent
+
+
+class ModeTests(unittest.TestCase):
+    def test_legacy_aliases_and_fallback(self):
+        self.assertEqual(agent.normalize_mode("quick"), "answer")
+        self.assertEqual(agent.normalize_mode("detailed"), "explain")
+        self.assertEqual(agent.normalize_mode("steps"), "steps")
+        self.assertEqual(agent.normalize_mode("bogus"), "explain")
+
+    def test_each_mode_has_distinct_format(self):
+        answer = agent.build_instruction("answer", "2+2=?")
+        explain = agent.build_instruction("explain", "2+2=?")
+        steps = agent.build_instruction("steps", "2+2=?")
+        self.assertIn("ONLY the final answer", answer)
+        self.assertIn("✅ پاسخ:", explain)
+        self.assertIn("step by step", steps)
+        self.assertIn("⚠️", answer)  # uncertainty note even in answer-only
+        self.assertIn("اطمینان", explain)
+
+
+class DetectTests(unittest.TestCase):
+    def test_multiple_choice_persian_and_latin(self):
+        self.assertEqual(agent.detect_question_type(
+            "کدام درست است؟\nالف) یک\nب) دو\nج) سه\nد) چهار"), "multiple_choice")
+        self.assertEqual(agent.detect_question_type(
+            "Which is correct?\na) one\nb) two\nc) three\nd) four"),
+            "multiple_choice")
+
+    def test_math_language_code_descriptive(self):
+        self.assertEqual(agent.detect_question_type("مشتق x^2 چیست؟"), "math")
+        self.assertEqual(agent.detect_question_type("معنی کلمهٔ کتاب چیست؟"),
+                         "language")
+        self.assertEqual(agent.detect_question_type(
+            "خروجی برنامه چیست؟ print(2+2)"), "code")
+        self.assertEqual(agent.detect_question_type(
+            "علت جنگ جهانی اول را توضیح دهید"), "descriptive")
+        self.assertEqual(agent.detect_question_type(""), "unknown")
+
+    def test_type_guidance_reaches_prompt(self):
+        instruction = agent.build_instruction(
+            "explain", "الف) ۱\nب) ۲\nج) ۳\nد) ۴")
+        self.assertIn("multiple-choice", instruction)
+
+
+class RequestTests(unittest.TestCase):
+    def test_request_shape_and_system(self):
+        payload = agent.build_request("answer", text="2+2؟")
+        self.assertIn("exam-answer agent",
+                      payload["systemInstruction"]["parts"][0]["text"])
+        self.assertEqual(payload["generationConfig"]["thinkingLevel"]
+                         if "thinkingLevel" in payload["generationConfig"]
+                         else payload["generationConfig"]["thinkingConfig"]
+                         ["thinkingLevel"], "LOW")
+        last = payload["contents"][-1]
+        self.assertEqual(last["role"], "user")
+        self.assertIn("Question: 2+2؟", last["parts"][0]["text"])
+
+    def test_image_part(self):
+        payload = agent.build_request("explain", image_png=b"png")
+        parts = payload["contents"][-1]["parts"]
+        self.assertIn("inline_data", parts[1])
+
+    def test_follow_up_context_capped_and_ordered(self):
+        context = [(f"q{i}", f"a{i}") for i in range(10)]
+        payload = agent.build_request("explain", text="چرا؟", context=context)
+        contents = payload["contents"]
+        self.assertEqual(len(contents), agent.MAX_CONTEXT_TURNS * 2 + 1)
+        self.assertEqual(contents[0]["parts"][0]["text"],
+                         f"q{10 - agent.MAX_CONTEXT_TURNS}")
+        self.assertEqual(contents[1]["role"], "model")
+        self.assertIn("follow-up", contents[-1]["parts"][0]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()
