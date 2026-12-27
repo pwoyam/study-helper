@@ -1,4 +1,7 @@
-"""API key storage in the macOS Keychain."""
+"""API key storage in the OS credential store.
+
+keyring maps to Keychain on macOS and Credential Manager on Windows.
+"""
 import keyring
 from keyring.errors import KeyringError
 
